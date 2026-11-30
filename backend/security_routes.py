@@ -1,10 +1,11 @@
 """Receives security incident notifications from the Deployer
-(deployer/falco_routes.py) and stores them for the dashboard.
+(deployer/routes/security.py) and stores them for the dashboard.
 
 IMPORTANT: this is downstream, not the primary alert handler. The Deployer
 receives raw Falco/Falcosidekick alerts directly and performs mitigation
-(scaling the offending Deployment to 0) using its own k8s ClusterRole — this
-endpoint only records what already happened, for the dashboard to show.
+(scaling the offending Deployment to 0, or deleting the offending build Job)
+using its own k8s ClusterRole — this endpoint only records what already
+happened, for the dashboard to show.
 
 Mirrors the pattern in github_routes.py: a factory function returning an
 APIRouter, registered in main.py via app.include_router(...).
@@ -57,9 +58,6 @@ def create_security_router() -> APIRouter:
         }
 
         try:
-            # alert_uuid is unique per Falco event, so this also absorbs
-            # duplicate-delivered notifications (mirrors how
-            # github_webhook_deliveries_col dedupes by delivery_id).
             security_events_col().insert_one(doc)
         except DuplicateKeyError:
             pass  # already recorded, not an error

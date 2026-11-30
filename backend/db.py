@@ -13,7 +13,7 @@ from pymongo import MongoClient, ASCENDING, DESCENDING
 from pymongo.collection import Collection
 from dotenv import load_dotenv
 
-load_dotenv() 
+load_dotenv()
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB  = os.getenv("MONGO_DB",  "buetpaas")
@@ -77,11 +77,11 @@ def init_indexes():
         },
     )
 
-    
+
     deployments_col().create_index("deployment_id", unique=True)
-    deployments_col().create_index("project_id")                      
+    deployments_col().create_index("project_id")
     deployments_col().create_index([("project_id", ASCENDING),
-                                    ("deployed_at", DESCENDING)])     
+                                    ("deployed_at", DESCENDING)])
     deployments_col().create_index("status")
     deployments_col().create_index("deployer.build_reference")
     github_installations_col().create_index("installation_id", unique=True)
