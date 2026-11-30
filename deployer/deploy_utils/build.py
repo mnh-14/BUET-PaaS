@@ -118,12 +118,16 @@ def build_image(user_config: Dict[str, Any]):
 		raise ValueError("'git_commit' must be a full 40-character commit SHA.")
 	builder = JobPipelineBuilder(app_name=user_config["app_name"], namespace=user_config["namespace"])
 	job_name = f"{user_config['app_name']}-{user_config['namespace']}-build-job"
+	# Remove a finished job of the same name first, so its garbage collection
+	# cannot take the new clone-token secret with it.
+	_delete_finished_job_if_present(job_name)
 	github_auth = user_config.get("github_auth") or {}
 	git_token = github_auth.get("token") if isinstance(github_auth, dict) else None
+	secret_name = _store_clone_token(job_name, git_token) if git_token else None
 	builder.apply_git_cloner(
 		git_url=user_config["git_url"],
 		branch=user_config.get("git_branch", "main"),
-		github_secret_name=_store_clone_token(job_name, git_token) if git_token else None,
+		github_secret_name=secret_name,
 		commit=commit,
 	)
 	user_config["image"] = image_name_for(user_config["app_name"], user_config["namespace"], commit)
@@ -133,9 +137,30 @@ def build_image(user_config: Dict[str, Any]):
 		build_args=user_config.get("build_args", {}),
 	)
 	build_conf = builder.build()
-	_delete_finished_job_if_present(build_conf["metadata"]["name"])
 	utils.create_from_dict(k3s_client, build_conf)
+	if secret_name:
+		_attach_secret_to_job(secret_name, job_name)
 	return build_conf
+
+
+def _attach_secret_to_job(secret_name: str, job_name: str) -> None:
+	"""Make the Job own its clone-token secret, so Kubernetes deletes the
+	secret automatically when the Job is removed (ttlSecondsAfterFinished)."""
+	batch_api = client.BatchV1Api(k3s_client)
+	core_api = client.CoreV1Api(k3s_client)
+	job = batch_api.read_namespaced_job(name=job_name, namespace=builder_namespace)
+	owner = {
+		"apiVersion": "batch/v1",
+		"kind": "Job",
+		"name": job_name,
+		"uid": job.metadata.uid,
+		"blockOwnerDeletion": False,
+	}
+	core_api.patch_namespaced_secret(
+		name=secret_name,
+		namespace=builder_namespace,
+		body={"metadata": {"ownerReferences": [owner]}},
+	)
 
 
 def check_build_status(name: str, namespace: str):
