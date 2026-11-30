@@ -16,6 +16,8 @@ DEFAULT_FLOATING_IP = os.getenv("DEFAULT_FLOATING_IP", "192.168.68.121")
 HARBOR_USER = os.getenv("HARBOR_USER", "admin")
 HARBOR_PASS = os.getenv("HARBOR_PASS", "")
 DEPLOYMENT_ENVIRONMENT: bool = os.getenv("DEPLOYMENT_ENVIRONMENT", "production").lower() == "production"
+# Kubernetes secret (in the builder namespace) that holds the Harbor credentials.
+DEPLOYER_SECRET_NAME = os.getenv("DEPLOYER_SECRET_NAME", "paas-deployer-env")
 
 class PaaSManifestBuilder:
     """
@@ -124,7 +126,7 @@ class PaaSManifestBuilder:
                 "name": self.app_name,
                 "image": DEFAULT_HARBOR_IP+"/buet-paas-student-apps/"+self.image,
                 "imagePullPolicy": "Always",
-                # "securityContext": container_security_context, # <-------------- INJECTED CONTAINER LEVEL SECURITY CONTEXT
+                "securityContext": container_security_context, # <-------------- INJECTED CONTAINER LEVEL SECURITY CONTEXT
                 "ports": [{"name": "http", "containerPort": self.container_port}],
                 "env": formatted_env,
                 "resources": {
@@ -411,16 +413,18 @@ class JobPipelineBuilder:
         self,
         git_url: str,
         branch: str = "main",
-        git_token: Optional[str] = None,
         github_secret_name: Optional[str] = None,
+        commit: Optional[str] = None,
     ) -> "JobPipelineBuilder":
         self._script_list.append("/usr/local/bin/clone-git.sh")
         self._env_vars["GIT_URL"] = git_url
         self._env_vars["GIT_BRANCH"] = branch
-        if git_token:
-            self._env_vars["GIT_TOKEN"] = git_token
+        if commit:
+            # Build exactly the commit that the backend scanned, not the branch head.
+            self._env_vars["GIT_COMMIT"] = commit
         if github_secret_name:
-            # Token is injected from a Kubernetes Secret instead of a plain env value.
+            # The clone token is injected from a per-job Kubernetes Secret, so it
+            # never appears as a plain value in the Job spec.
             self._github_secret_name = github_secret_name
         return self
 
@@ -442,10 +446,9 @@ class JobPipelineBuilder:
         # self._env_vars["IMAGE_DESTINATION"] = f"{DEFAULT_PRIVATE_IP}/buet-paas-student-apps/{self.app_name}-{self.namespace}:{image_tag}"
         self._env_vars["DOCKERFILE_PATH"] = dockerfile_path
 
-        # READS FROM THE .env FILE THAT WAS LOADED BY load_dotenv()!
-        if DEPLOYMENT_ENVIRONMENT:
-            self._env_vars["HARBOR_USER"] = HARBOR_USER
-            self._env_vars["HARBOR_PASS"] = HARBOR_PASS
+        # Harbor credentials are read from the deployer's Kubernetes secret at
+        # pod start (see build()), never written into the Job spec as values.
+        self._use_harbor_secret = DEPLOYMENT_ENVIRONMENT
 
         # if insecure:
         #     self._env_vars["EXTRA_FLAGS"] = "--insecure"
@@ -476,6 +479,16 @@ class JobPipelineBuilder:
                     "secretKeyRef": {"name": github_secret_name, "key": "token"}
                 },
             })
+        if getattr(self, "_use_harbor_secret", False):
+            # Only the two Harbor keys are exposed to the build pod; the rest of
+            # the deployer's secret (alert and incident tokens) stays private.
+            for key in ("HARBOR_USER", "HARBOR_PASS"):
+                container_env.append({
+                    "name": key,
+                    "valueFrom": {
+                        "secretKeyRef": {"name": DEPLOYER_SECRET_NAME, "key": key}
+                    },
+                })
 
         return {
             "apiVersion": "batch/v1",
@@ -502,7 +515,6 @@ class JobPipelineBuilder:
                             "image": self.builder_image,
                             "command": ["/bin/bash", "-e", "-c"],
                             "args": [multiline_script_block],
-                            "envFrom": [{"secretRef": {"name": "paas-deployer-env"}}],
                             "env": container_env,
                             "volumeMounts": [{
                                 "name": "workspace-vol",

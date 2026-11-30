@@ -3,6 +3,8 @@
 import re
 from typing import Any
 
+COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+
 
 RESOURCE_TIERS: dict[str, dict[str, Any]] = {
     "small": {
@@ -48,7 +50,11 @@ def build_deployer_config(project: dict, deployment: dict) -> dict[str, Any]:
         str(project.get("namespace") or project["user_id"])
     )
     app_name = kubernetes_name(project.get("app_name") or project["project_name"])
-    image_name = f"{app_name}-{namespace}-build:latest"
+    # Build and run exactly the commit that passed the SonarQube gate; the
+    # image is tagged with that commit (the deployer uses the same rule).
+    commit = deployment.get("commit_sha")
+    commit = commit.lower() if isinstance(commit, str) and COMMIT_SHA_PATTERN.fullmatch(commit) else None
+    image_name = f"{app_name}-{namespace}-build:{commit[:12] if commit else 'latest'}"
     return {
         "project_id": project["project_id"],
         "deployment_id": deployment["deployment_id"],
@@ -58,6 +64,7 @@ def build_deployer_config(project: dict, deployment: dict) -> dict[str, Any]:
         "git_branch": project.get("deploy_branch", "main"),
         "dockerfile_path": project.get("dockerfile_path", "Dockerfile"),
         "image": image_name,
+        "git_commit": commit,
         "container_port": int(project.get("container_port", DEFAULT_CONTAINER_PORT)),
         "env_vars": project.get("env_vars", {}),
         "grace_period_seconds": 30,

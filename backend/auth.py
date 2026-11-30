@@ -105,10 +105,19 @@ def require_user(request: Request) -> dict[str, Any]:
 
 
 def enforce_same_origin(request: Request) -> None:
-    """Reject cross-origin cookie-authenticated state changes."""
+    """Reject cross-origin cookie-authenticated state changes.
+
+    Browsers send an Origin header on state-changing requests. If it is
+    missing, fall back to the Referer; a request with neither is rejected
+    rather than trusted.
+    """
+    expected = GitHubAppSettings.from_env().frontend_url.rstrip("/")
     origin = request.headers.get("origin")
-    if not origin:
+    if origin:
+        if origin.rstrip("/") != expected:
+            raise HTTPException(status_code=403, detail="Origin is not allowed")
         return
-    expected = GitHubAppSettings.from_env().frontend_url
-    if origin.rstrip("/") != expected:
-        raise HTTPException(status_code=403, detail="Origin is not allowed")
+    referer = request.headers.get("referer") or ""
+    if referer == expected or referer.startswith(expected + "/"):
+        return
+    raise HTTPException(status_code=403, detail="Origin is not allowed")

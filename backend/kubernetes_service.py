@@ -229,6 +229,8 @@ class KubernetesService:
             "dockerfile_path": config["dockerfile_path"],
             "image": config["image"],
         }
+        if config.get("git_commit"):
+            payload["git_commit"] = config["git_commit"]
         if github_token:
             payload["github_auth"] = {"type": "installation_token", "token": github_token}
         result = self._request("POST", "/api/build", json=payload)
@@ -252,6 +254,8 @@ class KubernetesService:
             "grace_period_seconds": config["grace_period_seconds"],
             "read_only_rootfs": config["read_only_rootfs"],
         }
+        if config.get("git_commit"):
+            payload["git_commit"] = config["git_commit"]
         result = self._request("POST", "/api/deploy", json=payload)
         self._require_success(result, "deploy")
         return result

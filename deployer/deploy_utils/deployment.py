@@ -4,6 +4,7 @@ from typing import Any, Dict
 
 from kubernetes import client, utils
 
+from .build import COMMIT_SHA_PATTERN, image_name_for
 from .config import default_floating_ip
 from .kubernetes import _require_kube_client, k3s_client
 from k3s_conf import PaaSManifestBuilder
@@ -13,7 +14,11 @@ def deploy_application(user_config: Dict[str, Any]):
 	if not isinstance(user_config, dict):
 		raise ValueError("user_config must be a dictionary")
 	_require_kube_client()
-	user_config["image"] = f"{user_config['app_name']}-{user_config['namespace']}-build:latest"
+	commit = user_config.get("git_commit")
+	if commit is not None and not COMMIT_SHA_PATTERN.fullmatch(str(commit)):
+		raise ValueError("'git_commit' must be a full 40-character commit SHA.")
+	# Run exactly the image that was built (and scanned) for this commit.
+	user_config["image"] = image_name_for(user_config["app_name"], user_config["namespace"], commit)
 	manifest_builder = PaaSManifestBuilder(config=user_config)
 	manifest_as_list = manifest_builder.build_all_listed()
 	utils.create_from_dict(k3s_client, data=manifest_as_list)

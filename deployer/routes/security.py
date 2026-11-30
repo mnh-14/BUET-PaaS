@@ -21,6 +21,7 @@ an in-memory dedup set would be unreliable. Instead:
     enforces a unique index on alert_uuid.
 """
 
+import hmac
 import os
 import logging
 from datetime import datetime, timezone
@@ -78,6 +79,18 @@ SELF_PROTECT_POD_PREFIXES = {
 # (no build jobs, no student apps) ever runs there, so this is a harmless,
 # simple guard rather than a namespace-wide loophole like the old one was.
 SELF_PROTECT_NAMESPACES = {"falco"}
+# Platform namespaces are never scaled down or cleaned up automatically: an
+# alert there is recorded for the operators instead. Containment only acts on
+# student namespaces and on build jobs. Override with PLATFORM_NAMESPACES.
+_default_platform_namespaces = (
+    "kube-system,kube-public,kube-node-lease,metallb-system,monitoring,"
+    "traefik,cert-manager,harbor"
+)
+PLATFORM_NAMESPACES = {
+    n.strip()
+    for n in os.getenv("PLATFORM_NAMESPACES", _default_platform_namespaces).split(",")
+    if n.strip()
+}
 
 
 def _now_iso() -> str:
@@ -197,10 +210,13 @@ def _notify_backend(record: dict) -> None:
 
 @security_routes.route("/api/security/falco-alert", methods=["POST"])
 def receive_falco_alert():
-    if FALCO_WEBHOOK_TOKEN:
-        provided = request.headers.get("X-Falco-Token")
-        if provided != FALCO_WEBHOOK_TOKEN:
-            return jsonify({"status": "error", "message": "Invalid or missing token"}), 401
+    if not FALCO_WEBHOOK_TOKEN:
+        # Fail closed: an unauthenticated caller must never be able to make
+        # the deployer scale down or delete workloads.
+        return jsonify({"status": "error", "message": "Webhook token is not configured"}), 503
+    provided = request.headers.get("X-Falco-Token") or ""
+    if not hmac.compare_digest(provided, FALCO_WEBHOOK_TOKEN):
+        return jsonify({"status": "error", "message": "Invalid or missing token"}), 401
 
     payload = request.get_json(silent=True) or {}
     output_fields = payload.get("output_fields") or {}
@@ -217,6 +233,7 @@ def receive_falco_alert():
 
     is_self_protected = (
         namespace in SELF_PROTECT_NAMESPACES
+        or namespace in PLATFORM_NAMESPACES
         or (pod_name and any(pod_name.startswith(p) for p in SELF_PROTECT_POD_PREFIXES))
     )
 

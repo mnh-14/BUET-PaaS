@@ -11,14 +11,17 @@ Mirrors the pattern in github_routes.py: a factory function returning an
 APIRouter, registered in main.py via app.include_router(...).
 """
 
+import hmac
 import os
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pymongo.errors import DuplicateKeyError
 
+from auth import require_user
 from db import security_events_col
+from deployment_config import kubernetes_name
 
 
 SECURITY_NOTIFY_TOKEN = os.getenv("SECURITY_NOTIFY_TOKEN")
@@ -33,10 +36,12 @@ def create_security_router() -> APIRouter:
 
     @router.post("/incident", status_code=202)
     async def receive_incident(request: Request):
-        if SECURITY_NOTIFY_TOKEN:
-            provided = request.headers.get("x-security-token")
-            if provided != SECURITY_NOTIFY_TOKEN:
-                raise HTTPException(status_code=401, detail="Invalid or missing token")
+        if not SECURITY_NOTIFY_TOKEN:
+            # Fail closed: without a configured token nobody can write events.
+            raise HTTPException(status_code=503, detail="Incident token is not configured")
+        provided = request.headers.get("x-security-token") or ""
+        if not hmac.compare_digest(provided, SECURITY_NOTIFY_TOKEN):
+            raise HTTPException(status_code=401, detail="Invalid or missing token")
 
         payload: dict[str, Any] = await request.json()
 
@@ -66,12 +71,12 @@ def create_security_router() -> APIRouter:
 
     @router.get("/events")
     def list_events(
-        namespace: str | None = Query(default=None),
-        limit: int = Query(default=50, le=200),
+        limit: int = Query(default=50, ge=1, le=200),
+        user: dict = Depends(require_user),
     ):
-        query: dict[str, Any] = {}
-        if namespace:
-            query["k8s_namespace"] = namespace
+        # A student only ever sees events from their own namespace.
+        namespace = kubernetes_name(str(user.get("namespace") or user["user_id"]))
+        query: dict[str, Any] = {"k8s_namespace": namespace}
 
         cursor = (
             security_events_col()

@@ -11,6 +11,13 @@ from kubernetes import client, config
 from kubernetes.stream import stream
 import yaml
 
+# The deployer API requires the shared bearer token (DEPLOYER_API_TOKEN).
+AUTH_HEADERS = (
+    {"Authorization": f"Bearer {os.environ['DEPLOYER_API_TOKEN']}"}
+    if os.getenv("DEPLOYER_API_TOKEN") else {}
+)
+
+
 
 NAMESPACE = "test-user-002"
 BUILD_NAMESPACE = "buet-paas-system-team23"
@@ -76,6 +83,7 @@ def _load_kube_client():
 def _request(method, path, payload=None):
 	data = None if payload is None else json.dumps(payload).encode("utf-8")
 	headers = {"Content-Type": "application/json"} if payload is not None else {}
+	headers.update(AUTH_HEADERS)
 	request = Request(
 		f"{BASE_URL}{path}",
 		data=data,

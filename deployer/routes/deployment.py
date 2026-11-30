@@ -23,7 +23,13 @@ def api_deploy():
             "message": "Deployment manifest applied.",
             "app_name": user_config.get("app_name"),
             "namespace": user_config.get("namespace", "default"),
-            "manifest": result,
+            "image": user_config.get("image"),
+            # The applied manifests are not echoed: they contain the student's
+            # environment variables, which may be secrets.
+            "resources": [
+                f"{item.get('kind')}/{item.get('metadata', {}).get('name')}"
+                for item in result if isinstance(item, dict)
+            ],
         }), 202
     except Exception as exc:
         return jsonify({"status": "error", "message": str(exc)}), 400

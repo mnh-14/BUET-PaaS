@@ -23,7 +23,9 @@ def api_build():
             "app_name": user_config.get("app_name"),
             "namespace": user_config.get("namespace", "default"),
             "image": user_config.get("image"),
-            "job": result,
+            # Only the job name is returned; the full manifest is not echoed,
+            # since it describes credentials and build arguments.
+            "job_name": result["metadata"]["name"],
         }), 202
     except Exception as exc:
         return jsonify({"status": "error", "message": str(exc)}), 400

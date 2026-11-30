@@ -11,6 +11,13 @@ from kubernetes import client, config
 from kubernetes.stream import stream
 import yaml
 
+# The deployer API requires the shared bearer token (DEPLOYER_API_TOKEN).
+AUTH_HEADERS = (
+    {"Authorization": f"Bearer {os.environ['DEPLOYER_API_TOKEN']}"}
+    if os.getenv("DEPLOYER_API_TOKEN") else {}
+)
+
+
 
 NAMESPACE = "random-user-a"
 BASE_URL = os.getenv("DEPLOYER_URL", "http://deployment-service.buet-paas-system-team23.192.168.64.121.sslip.io").rstrip("/")
@@ -54,7 +61,7 @@ def _post(path, payload):
     request = Request(
         f"{BASE_URL}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **AUTH_HEADERS},
         method="POST",
     )
     try:
@@ -73,7 +80,7 @@ def _post(path, payload):
 
 
 def _get(path):
-    request = Request(f"{BASE_URL}{path}", method="GET")
+    request = Request(f"{BASE_URL}{path}", headers=AUTH_HEADERS, method="GET")
     try:
         with urlopen(request, timeout=30) as response:
             body = response.read().decode("utf-8")

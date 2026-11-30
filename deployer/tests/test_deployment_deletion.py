@@ -26,6 +26,13 @@ from urllib.request import Request, urlopen
 
 from kubernetes import client, config
 
+# The deployer API requires the shared bearer token (DEPLOYER_API_TOKEN).
+AUTH_HEADERS = (
+    {"Authorization": f"Bearer {os.environ['DEPLOYER_API_TOKEN']}"}
+    if os.getenv("DEPLOYER_API_TOKEN") else {}
+)
+
+
 
 BASE_URL = os.getenv(
     "DEPLOYER_URL",
@@ -45,7 +52,7 @@ def request_delete():
     request = Request(
         f"{BASE_URL}/api/deploy",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **AUTH_HEADERS},
         method="DELETE",
     )
 

@@ -1,5 +1,6 @@
 """Build operations exposed by the deployer service."""
 
+import re
 import time
 from typing import Any, Dict
 
@@ -76,19 +77,56 @@ def _delete_finished_job_if_present(job_name: str, wait_timeout_seconds: float =
 	)
 
 
+COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def image_name_for(app_name: str, namespace: str, commit: str | None) -> str:
+	"""Images are tagged with the commit they were built from, so every build
+	is traceable and a later build never overwrites an earlier one."""
+	tag = commit.lower()[:12] if commit else "latest"
+	return f"{app_name}-{namespace}-build:{tag}"
+
+
+def _store_clone_token(job_name: str, token: str) -> str:
+	"""Put the short-lived GitHub token in a per-job Secret and return its name,
+	so the token never appears as a plain value in the Job specification."""
+	secret_name = f"{job_name}-git-token"[:63].rstrip("-")
+	core_api = client.CoreV1Api(k3s_client)
+	body = client.V1Secret(
+		metadata=client.V1ObjectMeta(
+			name=secret_name,
+			labels={"managed-by": "paas-backend", "paas-stage": "build-job"},
+		),
+		string_data={"token": token},
+		type="Opaque",
+	)
+	try:
+		core_api.create_namespaced_secret(namespace=builder_namespace, body=body)
+	except client.exceptions.ApiException as exc:
+		if exc.status != 409:
+			raise
+		core_api.replace_namespaced_secret(name=secret_name, namespace=builder_namespace, body=body)
+	return secret_name
+
+
 def build_image(user_config: Dict[str, Any]):
 	if not isinstance(user_config, dict):
 		raise ValueError("user_config must be a dictionary")
 	_require_kube_client()
+	commit = user_config.get("git_commit")
+	if commit is not None and not COMMIT_SHA_PATTERN.fullmatch(str(commit)):
+		raise ValueError("'git_commit' must be a full 40-character commit SHA.")
 	builder = JobPipelineBuilder(app_name=user_config["app_name"], namespace=user_config["namespace"])
+	job_name = f"{user_config['app_name']}-{user_config['namespace']}-build-job"
 	github_auth = user_config.get("github_auth") or {}
 	git_token = github_auth.get("token") if isinstance(github_auth, dict) else None
 	builder.apply_git_cloner(
 		git_url=user_config["git_url"],
 		branch=user_config.get("git_branch", "main"),
-		git_token=git_token,
+		github_secret_name=_store_clone_token(job_name, git_token) if git_token else None,
+		commit=commit,
 	)
-	user_config["image"] = f"{user_config['app_name']}-{user_config['namespace']}-build:latest"
+	user_config["image"] = image_name_for(user_config["app_name"], user_config["namespace"], commit)
 	builder.apply_kaniko_build(
 		image_destination=user_config["image"],
 		dockerfile_path=user_config.get("dockerfile_path", "Dockerfile"),
