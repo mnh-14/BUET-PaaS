@@ -412,12 +412,16 @@ class JobPipelineBuilder:
         git_url: str,
         branch: str = "main",
         git_token: Optional[str] = None,
+        github_secret_name: Optional[str] = None,
     ) -> "JobPipelineBuilder":
         self._script_list.append("/usr/local/bin/clone-git.sh")
         self._env_vars["GIT_URL"] = git_url
         self._env_vars["GIT_BRANCH"] = branch
         if git_token:
             self._env_vars["GIT_TOKEN"] = git_token
+        if github_secret_name:
+            # Token is injected from a Kubernetes Secret instead of a plain env value.
+            self._github_secret_name = github_secret_name
         return self
 
     def apply_trivy_scan(self, severity: str = "CRITICAL,HIGH", fail_on_cve: bool = True) -> "JobPipelineBuilder":
@@ -463,6 +467,16 @@ class JobPipelineBuilder:
 
         multiline_script_block = "\n".join(self._script_list)
 
+        container_env = [{"name": k, "value": str(v)} for k, v in self._env_vars.items()]
+        github_secret_name = getattr(self, "_github_secret_name", None)
+        if github_secret_name:
+            container_env.append({
+                "name": "GITHUB_TOKEN",
+                "valueFrom": {
+                    "secretKeyRef": {"name": github_secret_name, "key": "token"}
+                },
+            })
+
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -489,7 +503,7 @@ class JobPipelineBuilder:
                             "command": ["/bin/bash", "-e", "-c"],
                             "args": [multiline_script_block],
                             "envFrom": [{"secretRef": {"name": "paas-deployer-env"}}],
-                            "env": [{"name": k, "value": str(v)} for k, v in self._env_vars.items()],
+                            "env": container_env,
                             "volumeMounts": [{
                                 "name": "workspace-vol",
                                 "mountPath": "/workspace"

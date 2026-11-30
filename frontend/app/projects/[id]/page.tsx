@@ -7,15 +7,20 @@ import { useAuth } from "@/context/AuthContext";
 import Navbar from "@/components/Navbar";
 import StatusBadge from "@/components/StatusBadge";
 import DeploymentHistory from "@/components/DeploymentHistory";
+import DeploymentFailurePanel from "@/components/DeploymentFailurePanel";
 import SecurityScanPanel from "@/components/SecurityScanPanel";
+import DeploymentLogsPanel from "@/components/DeploymentLogsPanel";
 import {
   getProject,
   getDeployment,
+  checkProjectUpdate,
+  subscribeToDeployment,
   deleteProject,
   redeployProject,
   Project,
   Deployment,
   DeploymentStatus,
+  UpdateCheck,
 } from "@/lib/api";
 
 // ─── Pipeline ─────────────────────────────────────────────────────────────────
@@ -24,8 +29,11 @@ const STAGES: DeploymentStatus[] = [
   "queued",
   "cloning",
   "security_scan_running",
-  "building",
-  "starting",
+  "build_queued",
+  "build_started",
+  "build_done",
+  "deploy_queued",
+  "deploy_started",
   "running",
 ];
 
@@ -33,29 +41,73 @@ const STAGE_LABELS: Record<string, string> = {
   queued: "Queued",
   cloning: "Cloning",
   security_scan_running: "Security Scan",
-  building: "Building",
-  starting: "Starting",
+  build_queued: "Build Queue",
+  build_started: "Build Started",
+  build_done: "Build Done",
+  deploy_queued: "Deploy Queue",
+  deploy_started: "Deploy Started",
   running: "Running",
 };
 
-const POLLING_STATUSES: DeploymentStatus[] = [
+const NO_LOG_STATUSES: DeploymentStatus[] = [
   "queued",
   "cloning",
   "security_scan_running",
   "security_scan_passed",
-  "building",
-  "starting",
+  "security_scan_failed",
+  "security_scan_error",
 ];
 
-function Pipeline({ status }: { status: DeploymentStatus }) {
-  const normalizedStatus = status === "security_scan_passed" ? "building" : status;
-  const currentIdx = STAGES.indexOf(normalizedStatus);
+const ACTIVE_STATUSES: DeploymentStatus[] = [
+  "queued",
+  "cloning",
+  "security_scan_running",
+  "security_scan_passed",
+  "build_queued",
+  "build_started",
+  "build_done",
+  "deploy_queued",
+  "deploy_started",
+];
+
+function Pipeline({
+  status,
+  failedStage,
+}: {
+  status: DeploymentStatus;
+  failedStage?: string;
+}) {
+  const normalizedStatus =
+    status === "security_scan_passed" ? "build_queued" : status;
+  const targetIdx = STAGES.indexOf(normalizedStatus);
   const securityFailed =
     status === "security_scan_failed" || status === "security_scan_error";
   const failed = status === "failed" || securityFailed;
+  const recordedFailedIdx = failedStage
+    ? STAGES.indexOf(failedStage as DeploymentStatus)
+    : -1;
   const failedIdx = securityFailed
     ? STAGES.indexOf("security_scan_running")
-    : Math.max(currentIdx, 0);
+    : recordedFailedIdx >= 0
+      ? recordedFailedIdx
+      : Math.max(targetIdx, 0);
+
+  // Status updates are polled server-side, so a fast stage (e.g. a quick
+  // security scan) can be overwritten before it's ever read from the DB and
+  // sent down. Step forward one stage at a time instead of snapping straight
+  // to the latest status, so every stage still gets a visible "current" beat.
+  const [displayedIdx, setDisplayedIdx] = useState(targetIdx);
+
+  useEffect(() => {
+    if (failed || targetIdx < 0 || displayedIdx >= targetIdx) return;
+    const timer = setTimeout(
+      () => setDisplayedIdx((idx) => Math.min(idx + 1, targetIdx)),
+      500,
+    );
+    return () => clearTimeout(timer);
+  }, [displayedIdx, targetIdx, failed]);
+
+  const currentIdx = failed ? targetIdx : displayedIdx;
 
   return (
     <div className="flex items-center gap-0 overflow-x-auto py-2">
@@ -174,43 +226,38 @@ export default function ProjectDetailPage() {
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [redeployLoading, setRedeployLoading] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (!authLoading && !user) router.replace("/");
   }, [user, authLoading, router]);
 
-  const stopPolling = useCallback(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
+  const stopEvents = useCallback(() => {
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
   }, []);
 
-  const startPolling = useCallback(
+  const startEvents = useCallback(
     (deploymentId: string) => {
-      stopPolling();
-      intervalRef.current = setInterval(async () => {
-        try {
-          const d = await getDeployment(deploymentId);
-          setLatestDeployment(d);
-          if (
-            d.status === "running" ||
-            d.status === "failed" ||
-            d.status === "security_scan_failed" ||
-            d.status === "security_scan_error"
-          ) {
-            stopPolling();
-            // Refresh full project to get updated deployments list
+      stopEvents();
+      eventSourceRef.current = subscribeToDeployment(
+        deploymentId,
+        (deployment) => {
+          setLatestDeployment(deployment);
+          if (!ACTIVE_STATUSES.includes(deployment.status)) {
+            stopEvents();
             getProject(projectId).then(setProject).catch(() => {});
           }
-        } catch {
-          /* ignore poll errors */
-        }
-      }, 3000);
+        },
+        () => {
+          getDeployment(deploymentId).then(setLatestDeployment).catch(() => {});
+        },
+      );
     },
-    [stopPolling, projectId]
+    [stopEvents, projectId]
   );
 
   // Initial load
@@ -223,17 +270,36 @@ export default function ProjectDetailPage() {
         const latest = p.deployments?.[0] ?? null;
         setLatestDeployment(latest);
 
-        if (latest && POLLING_STATUSES.includes(latest.status)) {
-          startPolling(latest.deployment_id);
+        if (latest && ACTIVE_STATUSES.includes(latest.status)) {
+          startEvents(latest.deployment_id);
         }
+        setCheckingUpdate(true);
+        checkProjectUpdate(projectId)
+          .then(setUpdateCheck)
+          .catch((err: unknown) =>
+            setActionError(err instanceof Error ? err.message : "Could not check GitHub")
+          )
+          .finally(() => setCheckingUpdate(false));
       })
       .catch((err: unknown) =>
         setError(err instanceof Error ? err.message : "Failed to load project")
       )
       .finally(() => setLoading(false));
 
-    return () => stopPolling();
-  }, [user, projectId, startPolling, stopPolling]);
+    return () => stopEvents();
+  }, [user, projectId, startEvents, stopEvents]);
+
+  async function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    setActionError("");
+    try {
+      setUpdateCheck(await checkProjectUpdate(projectId));
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Could not check GitHub");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
 
   async function handleDelete() {
     setDeleteLoading(true);
@@ -252,7 +318,6 @@ export default function ProjectDetailPage() {
     setRedeployLoading(true);
     try {
       const data = await redeployProject(projectId);
-      // Start polling the new deployment
       const newDeploy: Deployment = {
         deployment_id: data.deployment_id,
         project_id: projectId,
@@ -260,7 +325,8 @@ export default function ProjectDetailPage() {
         deployed_at: new Date().toISOString(),
       };
       setLatestDeployment(newDeploy);
-      startPolling(data.deployment_id);
+      setUpdateCheck((current) => current ? { ...current, latest_remote_sha: data.commit_sha } : current);
+      startEvents(data.deployment_id);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : "Failed to redeploy");
     } finally {
@@ -269,6 +335,10 @@ export default function ProjectDetailPage() {
   }
 
   if (authLoading || !user) return null;
+  const deploymentActive = latestDeployment
+    ? ACTIVE_STATUSES.includes(latestDeployment.status)
+    : false;
+  const canDeploy = Boolean(updateCheck?.update_available) && !deploymentActive;
 
   return (
     <div className="min-h-screen bg-[#0d0d0d]">
@@ -336,16 +406,32 @@ export default function ProjectDetailPage() {
                   <p className="text-xs text-gray-600 mt-1">
                     Created {new Date(project.created_at).toLocaleDateString()}
                   </p>
+                  <div className="mt-3 text-xs font-mono text-gray-500 space-y-1">
+                    <p>Branch: <span className="text-gray-300">{project.deploy_branch}</span></p>
+                    <p>Deployed: <span className="text-gray-300">{updateCheck?.last_deployed_sha?.slice(0, 8) ?? "Never"}</span></p>
+                    <p>Latest: <span className="text-gray-300">{updateCheck?.latest_remote_sha?.slice(0, 8) ?? "Checking…"}</span></p>
+                  </div>
                 </div>
 
                 {/* Action buttons */}
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     onClick={handleRedeploy}
-                    disabled={redeployLoading}
-                    className="text-sm font-mono px-4 py-2 rounded-xl border border-[#c8f135]/30 text-[#c8f135] hover:bg-[#c8f135]/10 transition-colors disabled:opacity-50"
+                    disabled={redeployLoading || checkingUpdate || !canDeploy}
+                    className={
+                      redeployLoading || checkingUpdate || !canDeploy
+                        ? "text-sm font-mono px-4 py-2 rounded-xl border border-[#2a2a2a] text-gray-600 cursor-not-allowed"
+                        : "text-sm font-mono px-4 py-2 rounded-xl border border-[#c8f135]/30 text-[#c8f135] hover:bg-[#c8f135]/10 transition-colors"
+                    }
                   >
-                    {redeployLoading ? "…" : "↺ Redeploy"}
+                    {redeployLoading ? "Starting…" : "Deploy latest commit"}
+                  </button>
+                  <button
+                    onClick={handleCheckUpdate}
+                    disabled={checkingUpdate || deploymentActive}
+                    className="text-sm font-mono px-4 py-2 rounded-xl border border-[#333] text-gray-300 hover:border-[#555] transition-colors disabled:opacity-50"
+                  >
+                    {checkingUpdate ? "Checking…" : "Check updates"}
                   </button>
                   <button
                     onClick={() => { setActionError(""); setShowDeleteModal(true); }}
@@ -370,9 +456,27 @@ export default function ProjectDetailPage() {
                   Deployment Status
                 </h2>
 
-                <Pipeline status={latestDeployment.status} />
+                <Pipeline
+                  key={latestDeployment.deployment_id}
+                  status={latestDeployment.status}
+                  failedStage={latestDeployment.failed_stage}
+                />
+
+                {latestDeployment.status_message && (
+                  <p className="text-xs font-mono text-gray-400 mt-4 mb-4">
+                    {latestDeployment.status_message}
+                  </p>
+                )}
 
                 <SecurityScanPanel deployment={latestDeployment} />
+                <DeploymentFailurePanel deployment={latestDeployment} />
+
+                {!NO_LOG_STATUSES.includes(latestDeployment.status) && (
+                  <DeploymentLogsPanel
+                    key={latestDeployment.deployment_id}
+                    deploymentId={latestDeployment.deployment_id}
+                  />
+                )}
 
                 {/* Running state */}
                 {latestDeployment.status === "running" &&
@@ -401,27 +505,11 @@ export default function ProjectDetailPage() {
                     </div>
                   )}
 
-                {/* Failed state */}
-                {latestDeployment.status === "failed" && (
-                  <div className="mt-6 p-4 bg-red-900/20 border border-red-800/40 rounded-xl">
-                    <div className="flex items-center gap-2 mb-2">
-                      <span className="text-red-400 font-mono font-bold text-sm">
-                        Deployment Failed
-                      </span>
-                    </div>
-                    {latestDeployment.error_summary && (
-                      <pre className="text-xs text-red-300 bg-red-900/20 rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all">
-                        {latestDeployment.error_summary}
-                      </pre>
-                    )}
-                  </div>
-                )}
-
                 {/* In-progress state */}
-                {POLLING_STATUSES.includes(latestDeployment.status) && (
+                {ACTIVE_STATUSES.includes(latestDeployment.status) && (
                   <div className="mt-4 flex items-center gap-2 text-xs text-gray-500">
                     <span className="w-3 h-3 border-2 border-gray-600 border-t-[#c8f135] rounded-full animate-spin" />
-                    Updating every 3 seconds…
+                    Receiving live deployment updates…
                   </div>
                 )}
               </div>

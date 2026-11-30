@@ -1,152 +1,74 @@
 # BUET-PaaS backend
 
-FastAPI orchestrates authenticated project creation, GitHub App access, signed webhooks, exact-commit checkout, SonarQube gating, image builds, Docker execution, and per-project tunnels. MongoDB stores users, projects, deployment history, GitHub installation associations, OAuth state, and webhook delivery idempotency records.
+The FastAPI backend owns authentication, GitHub App access, on-demand commit checks, repository inspection, the SonarQube quality gate, Kubernetes orchestration, MongoDB deployment state, and SSE status delivery.
 
-## Architecture
+## Deployment flow
 
-There is exactly one App-level webhook for every user, installation, repository, and project:
+1. Signup provisions a DNS-safe Kubernetes namespace through `POST /api/namespace`. A user then connects the GitHub App and creates a project by selecting a repository, branch, project name, size, and optional runtime environment variables.
+2. Project creation stores configuration only; it does not deploy automatically.
+3. `POST /api/v1/projects/{project_id}/check-update` asks GitHub for the selected branch head and compares it with `last_deployed_sha`.
+4. `POST /api/v1/deployments/redeploy/{project_id}` resolves the head again, clones it with a short-lived installation token, and runs the SonarQube quality gate.
+5. After the gate passes, the backend discovers the Dockerfile and exposed port, maps the selected size to bounded Kubernetes resources, and calls the deployment service on the Kubernetes VM.
+6. For private repositories the build request includes a short-lived GitHub App installation token. The VM service must create a temporary namespaced Secret and delete it when the clone finishes. The backend never stores this token.
+7. The backend starts a build, polls its status every five seconds, starts deployment after the build completes, then polls until the container is running and the service returns its URL. Only state changes are stored in MongoDB.
+8. `GET /api/v1/deployments/{deployment_id}/events` streams changed MongoDB deployment documents to the browser with Server-Sent Events. Normal GET endpoints remain the reconnect and recovery source.
 
-```text
-POST /api/v1/github/webhook
-```
+There is no GitHub webhook, continuous GitHub poller, local application Docker build/run, Cloudflare application tunnel, Kubernetes Watch connection, WebSocket, or callback endpoint in this flow.
 
-GitHub pushes are matched by immutable installation ID, immutable repository ID, and configured branch. The signed event's exact `after` SHA is queued; the webhook neither calls the public redeploy endpoint nor polls GitHub.
+## Kubernetes VM service contract
 
-```text
-Student
-  -> BUET-PaaS session
-  -> GitHub App installation and OAuth verification
-  -> authorized repository and branch selection
-  -> initial exact-SHA deployment
-  -> GitHub push
-  -> central signed webhook
-  -> idempotent deployment queue
-  -> short-lived installation token
-  -> exact commit checkout
-  -> SonarQube Quality Gate
-  -> Pack/Docker build and run
-```
+The current Flask service listens on port `5000`; set `KUBERNETES_DEPLOYER_URL=http://<vm-private-ip>:5000` when it is exposed directly on the private network. Its Kubernetes `ClusterIP` service instead exposes port `80` and is reachable only from within the cluster. `KUBERNETES_DEPLOYER_TOKEN` is optional because the current service does not enforce authentication.
 
-Installation tokens are generated only for GitHub API operations and checkout. They are passed through an ephemeral `GIT_ASKPASS` environment, never Git arguments, MongoDB, repository URLs, logs, or browser responses.
+- `POST /api/build` accepts the flat application config, including `app_name`, namespace, Git URL/branch, Dockerfile path, and image. It returns HTTP 202 with `status: success`.
+- `POST /api/deploy` accepts the flat application config, including image, container port, replicas, individual CPU/RAM fields, environment variables, grace period, and read-only-root setting. It returns HTTP 202 with `status: success`.
+- `POST /api/build/status` accepts `{name, namespace}` and returns `result` as `Pending`, `Running`, `Succeeded`, `Failed`, or `Unknown`.
+- `POST /api/deploy/status` accepts `{name, namespace}` and returns `result` as `Pending`, `Running`, `Failed`, or `Unknown`.
+- `POST /api/namespace` accepts `{namespace}` and idempotently ensures the user namespace exists.
+- `GET /health` is recommended for operations, although the application workflow does not depend on it.
 
-## GitHub App configuration
+The backend maps these results to `build_queued`, `build_started`, `build_done`, `deploy_queued`, `running`, or `failed`; SSE forwards MongoDB changes to the browser. The current deploy status cannot distinguish `deploy_started`, and the live URL will be generated later when its pattern is finalized. Restart safety still requires the service's create operations to become idempotent. Private Kubernetes-side Git cloning also still requires the deployer to consume the short-lived `github_auth` sent by the backend.
 
-Create the GitHub App manually. Recommended settings:
+Failed deployments retain the backward-compatible `error_summary` and also expose a structured `failure` object containing the responsible service, failed stage, user-safe summary, reason, suggested action, and bounded technical details. SonarQube credentials and unexpected internal tracebacks are never included.
 
-- Public app if students outside the owner account must install it.
-- Request user authorization during installation: enabled.
-- Repository permission `Contents: Read-only` plus metadata access.
-- Subscribe to `Push`, `Installation`, and `Installation repositories`.
-- Webhook URL: `https://hooks.example.com/api/v1/github/webhook`.
-- Callback/setup URL: `https://hooks.example.com/api/v1/github/callback`.
-- Use a high-entropy webhook secret matching the backend environment.
+## Project inputs
 
-Organization installations may require owner approval. Pending requests do not create an active connection. Installation suspension/deletion and repository removal disable auto-deployment without deleting history.
+- GitHub App installation and repository
+- Deployment branch
+- Project name
+- `small`, `medium`, or `large` instance size
+- Optional runtime environment variables
 
-## Environment and secret storage
+Namespace is derived from the authenticated user ID. Dockerfile path and container port are discovered by the backend. Image destination, replicas, CPU, RAM, registry settings, and domains are generated by the platform.
 
-Copy `.env.example` to `.env`. Required GitHub values are:
+## Main endpoints
 
-```dotenv
-GITHUB_APP_ID=
-GITHUB_APP_CLIENT_ID=
-GITHUB_APP_CLIENT_SECRET=
-GITHUB_APP_SLUG=
-GITHUB_APP_PRIVATE_KEY_PATH=/secure/outside/repository/buet-paas-app.pem
-GITHUB_WEBHOOK_SECRET=
-GITHUB_CALLBACK_URL=https://hooks.example.com/api/v1/github/callback
-GITHUB_INSTALL_URL=https://github.com/apps/<app-slug>/installations/new
-FRONTEND_URL=http://localhost:3000
-SESSION_SECRET=
-```
+- `GET /api/v1/github/connect`
+- `GET /api/v1/github/installations`
+- `GET /api/v1/github/repositories`
+- `GET /api/v1/github/repositories/{repository_id}/branches`
+- `POST /api/v1/projects`
+- `POST /api/v1/projects/{project_id}/check-update`
+- `POST /api/v1/deployments/redeploy/{project_id}`
+- `GET /api/v1/deployments/{deployment_id}`
+- `GET /api/v1/deployments/{deployment_id}/events`
+- `GET /api/v1/projects/{project_id}`
+- `DELETE /api/v1/projects/{project_id}`
 
-Keep the private key outside this repository and restrict it:
+## Configuration
 
-```bash
-chmod 600 /secure/outside/repository/buet-paas-app.pem
-```
+Copy `.env.example` to `.env`. Required integrations include MongoDB, SonarQube, GitHub App credentials, a session secret, and the private Kubernetes VM service URL/token. The backend needs no kubeconfig or Kubernetes RBAC access. GitHub App tokens are never stored in MongoDB or sent to the frontend.
 
-SonarQube values remain in `.env.example`. Startup validates required GitHub settings and the key path without printing secret values.
+`GIT_CLONE_TIMEOUT_SECONDS` and `GIT_CHECKOUT_TIMEOUT_SECONDS` control local source preparation. Both default to 300 seconds and can be increased for large repositories or Git LFS downloads without changing the Kubernetes service.
 
-## Authentication
-
-Login creates a signed HTTP-only SameSite cookie. The frontend restores identity from `/api/v1/session` and stores no authentication token in localStorage. Protected endpoints derive `user_id` from the cookie. State changes enforce the configured frontend Origin. New passwords use Argon2id; legacy SHA-256 hashes are transparently migrated after successful login.
-
-## Cloudflare ingress
-
-GitHub needs one backend ingress, separate from per-project application tunnels.
-
-Development Quick Tunnel:
+## Run and test
 
 ```bash
-cloudflared tunnel --url http://localhost:8000
-```
-
-Its random hostname changes when restarted, so update GitHub webhook and callback URLs each time.
-
-Stable development/production uses a named tunnel:
-
-```text
-https://hooks.example.com/api/v1/github/webhook
-    -> named Cloudflare Tunnel
-    -> http://localhost:8000/api/v1/github/webhook
-```
-
-Do not put interactive Cloudflare Access login in front of the webhook. `X-Hub-Signature-256` HMAC validation authenticates it before JSON parsing.
-
-## Run
-
-```bash
-docker compose up -d buet-paas-database
-cd backend
-bash setup.sh
+python3 -m venv venv
 source venv/bin/activate
+pip install -r requirements.txt
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-`poller.py` is deprecated and must not run during normal webhook operation. `GITHUB_PAT` is no longer required. URL-only public projects remain readable and manually redeployable, but are `legacy_public`, have webhook auto-deploy disabled, and receive no unverified installation ID.
-
-## Main API flow
-
-- `POST /api/v1/users/login`: set backend session.
-- `GET /api/v1/session`: restore frontend identity.
-- `GET /api/v1/github/connect`: start one-time state-protected installation/OAuth.
-- `GET /api/v1/github/callback`: verify user access; persist only associations.
-- `GET /api/v1/github/installations`: list the user's connections.
-- `GET /api/v1/github/repositories`: list authorized public/private repositories.
-- `GET /api/v1/github/repositories/{id}/branches`: list branches.
-- `POST /api/v1/projects`: verify IDs/branch, resolve exact SHA, queue deployment.
-- `POST /api/v1/github/webhook`: the only App webhook.
-
-## Test
-
 ```bash
-cd backend
-source venv/bin/activate
-python -m pytest -q
+pytest -q
 ```
-
-Manual signed ping:
-
-```bash
-payload='{"zen":"test"}'
-signature="sha256=$(printf %s "$payload" | openssl dgst -sha256 -hmac "$GITHUB_WEBHOOK_SECRET" -hex | awk '{print $2}')"
-curl -i -X POST http://localhost:8000/api/v1/github/webhook \
-  -H "Content-Type: application/json" \
-  -H "X-Hub-Signature-256: $signature" \
-  -H "X-GitHub-Event: ping" \
-  -H "X-GitHub-Delivery: manual-test-1" \
-  --data "$payload"
-```
-
-## Troubleshooting and operations
-
-- Missing configuration: fill all required variables and restart.
-- Private key unavailable: use an absolute external path and check permissions.
-- Pending organization approval: an owner must approve, then the student reconnects.
-- Revoked access: reinstall or update selected repository access.
-- Valid push ignored: check installation ID, repository ID, branch, `auto_deploy`, and access status.
-- Duplicate delivery/commit: expected automatic idempotency.
-- Checkout failure: confirm Contents read permission and repository selection.
-
-A future low-frequency reconciliation job may compare branch heads after webhook outages. It must never replace webhooks as the primary trigger.

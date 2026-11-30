@@ -30,12 +30,24 @@ const statusConfig: Record<
     label: "Scan Error",
     classes: "bg-red-900/50 text-red-300 border border-red-800",
   },
-  building: {
-    label: "Building",
+  build_queued: {
+    label: "Build Queued",
     classes: "bg-amber-900/50 text-amber-300 border border-amber-800",
   },
-  starting: {
-    label: "Starting",
+  build_started: {
+    label: "Build Started",
+    classes: "bg-amber-900/50 text-amber-300 border border-amber-800",
+  },
+  build_done: {
+    label: "Build Done",
+    classes: "bg-green-900/50 text-green-300 border border-green-800",
+  },
+  deploy_queued: {
+    label: "Deploy Queued",
+    classes: "bg-orange-900/50 text-orange-300 border border-orange-800",
+  },
+  deploy_started: {
+    label: "Deploy Started",
     classes: "bg-orange-900/50 text-orange-300 border border-orange-800",
   },
   running: {

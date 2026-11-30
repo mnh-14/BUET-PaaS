@@ -6,23 +6,22 @@
 
 import os
 import stat
-import hashlib
 import asyncio
 import shutil
 import subprocess
 import threading
-import time
 import uuid
 import re
-import socket
 import tempfile
+import json
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from typing import Any, Literal
 from security_routes import create_security_router
 
 from auth import (
@@ -35,6 +34,12 @@ from auth import (
 )
 from config import GitHubAppSettings, SonarSettings
 from deployment_service import queue_deployment
+from deployment_config import (
+    DEFAULT_CONTAINER_PORT as KUBERNETES_DEFAULT_CONTAINER_PORT,
+    build_deployer_config,
+    kubernetes_name,
+)
+from kubernetes_service import KubernetesDeploymentError, KubernetesService
 from github_app import GitHubAppService
 from github_routes import create_github_router
 from services.sonarqube_service import (
@@ -42,12 +47,10 @@ from services.sonarqube_service import (
     SonarQubeService,
 )
 
-import tunnel
 from db import (
     users_col,
     projects_col,
     deployments_col,
-    tunnels_col,
     github_connections_col,
     github_installations_col,
     init_indexes,
@@ -63,15 +66,9 @@ def safe_rmtree(path: str):
     if os.path.exists(path):
         shutil.rmtree(path, onexc=_force_remove_readonly)
 
-PORT_START      = 9000
-PORT_END        = 9999
-PACK_BUILDER    = "paketobuildpacks/builder-jammy-base"
-DEFAULT_CONTAINER_PORT = 3000  
-# tunnel.CLOUDFLARED_EXECUTABLE= "paketobuildpacks/builder-jammy-base"
-DOCKER_NETWORK = "BUET-PaaS-network-v1.0"  # ensure this Docker network exists
+DEFAULT_CONTAINER_PORT = KUBERNETES_DEFAULT_CONTAINER_PORT
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
-_port_lock = threading.Lock()
 _project_locks: dict[str, threading.Lock] = {}
 _project_locks_mutex = threading.Lock()
 
@@ -82,93 +79,6 @@ def get_project_lock(project_id: str) -> threading.Lock:
         if project_id not in _project_locks:
             _project_locks[project_id] = threading.Lock()
         return _project_locks[project_id]
-
-
-def find_free_port() -> int:
-    """Returns the lowest port in 9000–9999 not used by a running container."""
-    used = {
-        doc["port"]
-        for doc in deployments_col().find(
-            {"status": {"$in": [
-                "queued", "cloning", "security_scan_running",
-                "security_scan_passed", "building", "starting", "running"
-            ]},
-             "port": {"$exists": True}},
-            {"port": 1}
-        )
-    }
-    for port in range(PORT_START, PORT_END + 1):
-        if port not in used:
-            return port
-    raise RuntimeError("All ports 9000–9999 are occupied.")
-
-
-def pack_available() -> bool:
-    return shutil.which("pack") is not None
-
-
-def get_or_create_tunnel(port: int, project_id: str) -> str:
-    """
-    Returns a public Cloudflare tunnel URL for the given host port.
-    Logic:
-      1. Check tunnels collection — if a tunnel already exists for this
-         port, reuse its URL (no need to open a new one)
-      2. If not, call cloudflared to open a new tunnel, store URL in DB
-      3. If CLOUDFLARED_PATH is not set, fall back to localhost URL
-    """
-    if not tunnel.CLOUDFLARED_EXECUTABLE:
-        return f"http://localhost:{port}"
-
-    # Check if tunnel already exists for this port
-    existing = tunnels_col().find_one({"port": port})
-    if existing:
-        print(f"  [TUNNEL] Reusing existing tunnel for port {port}: {existing['tunnel_url']}")
-        return existing["tunnel_url"]
-
-    # Open a new tunnel by importing and calling tunnel.py's start_tunnel
-    try:
-        # import importlib.util, sys as _sys
-        # tunnel_path = os.path.join(os.path.dirname(__file__), "tunnel.py")
-        # spec = importlib.util.spec_from_file_location("tunnel", tunnel_path)
-        # tunnel_mod = importlib.util.module_from_spec(spec)
-        # spec.loader.exec_module(tunnel_mod)
-        # tunnel_mod.CLOUDFLARED_EXECUTABLE = CLOUDFLARED_PATH
-        # # spec.loader.exec_module(tunnel_mod)
-
-        tunnel_url = tunnel.start_tunnel(f"localhost:{port}")
-
-        if tunnel_url:
-            tunnels_col().insert_one({
-                "port":       port,
-                "tunnel_url": tunnel_url,
-                "project_id": project_id,
-                "created_at": datetime.now(timezone.utc)
-            })
-            print(f"  [TUNNEL] New tunnel for port {port}: {tunnel_url}")
-            return tunnel_url
-        else:
-            print(f"  [TUNNEL] Failed to create tunnel — falling back to localhost")
-            return f"http://localhost:{port}"
-
-    except Exception as e:
-        print(f"  [TUNNEL] Error creating tunnel: {e} — falling back to localhost")
-        return f"http://localhost:{port}"
-
-
-def stop_all_tunnels():
-    """
-    Stops all running cloudflared tunnels and clears the tunnels collection.
-    Called when a project is deleted or all projects are stopped.
-    """
-    if not tunnel.CLOUDFLARED_EXECUTABLE:
-        return
-
-    try:
-        tunnel.stop_tunnels()
-        tunnels_col().delete_many({})
-        print("  [TUNNEL] All tunnels stopped and collection cleared.")
-    except Exception as e:
-        print(f"  [TUNNEL] Error stopping tunnels: {e}")
 
 
 def parse_expose_port(dockerfile_dir: str) -> int:
@@ -221,42 +131,218 @@ def find_dockerfile(work_dir: str) -> str | None:
     return None
 
 
-def wait_for_container_ready(project_id: str, port: int, timeout: int = 30) -> None:
-    """Require the container to stay alive and accept TCP before publishing a URL."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        inspection = subprocess.run(
-            [
-                "docker", "inspect", "--format",
-                "{{.State.Running}} {{.State.Status}} {{.State.ExitCode}}",
-                project_id,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            shell=False,
-        )
-        state = inspection.stdout.strip().lower()
-        if inspection.returncode != 0 or not state.startswith("true "):
-            raise RuntimeError(
-                "Container exited before becoming ready. Check the container logs."
-            )
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return
-        except OSError:
-            time.sleep(1)
+COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+GIT_CLONE_TIMEOUT_SECONDS = int(os.getenv("GIT_CLONE_TIMEOUT_SECONDS", "300"))
+GIT_CHECKOUT_TIMEOUT_SECONDS = int(os.getenv("GIT_CHECKOUT_TIMEOUT_SECONDS", "300"))
 
-    raise RuntimeError(
-        f"Container is running but did not accept connections on host port {port} "
-        f"within {timeout} seconds. Verify the Dockerfile EXPOSE port."
+
+def deployment_failure(
+    *,
+    source: str,
+    stage: str,
+    title: str,
+    summary: str,
+    reason: str,
+    suggestion: str,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a bounded, user-displayable failure without credentials or tracebacks."""
+    failure: dict[str, Any] = {
+        "source": source,
+        "stage": stage,
+        "title": title[:200],
+        "summary": summary[:1000],
+        "reason": reason[:1500],
+        "suggestion": suggestion[:1000],
+    }
+    if details:
+        failure["details"] = details
+    return failure
+
+
+def sonarqube_error_failure(error: SonarQubeError) -> dict[str, Any]:
+    message = str(error)
+    lowered = message.lower()
+    if "invalid sonarqube configuration" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarQube configuration is invalid",
+            summary=message,
+            reason="A required SonarQube backend setting has an invalid value.",
+            suggestion="Ask the backend administrator to correct the named SONAR_* setting and restart the backend.",
+        )
+    if "authentication" in lowered or "sonar_token" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarQube authentication failed",
+            summary=message,
+            reason="The backend could not authenticate to SonarQube with its configured token.",
+            suggestion="Ask the platform administrator to verify SONAR_TOKEN and its project permissions.",
+        )
+    if "unavailable" in lowered or "status=down" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarQube is unavailable",
+            summary=message,
+            reason="The SonarQube server was not reachable or was not ready during this scan.",
+            suggestion="Retry later. If it repeats, ask the SonarQube administrator to check service health and network access.",
+        )
+    if "executable was not found" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarScanner is not installed",
+            summary=message,
+            reason="The backend could not find the configured sonar-scanner executable.",
+            suggestion="Ask the backend administrator to install SonarScanner or correct SONAR_SCANNER_BIN.",
+        )
+    if "timed out" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarQube scan timed out",
+            summary=message,
+            reason="The repository analysis did not finish within the configured scan timeout.",
+            suggestion="Retry once; for a large repository, ask the backend administrator to increase SONAR_SCAN_TIMEOUT.",
+        )
+    if "out of memory" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarScanner ran out of memory",
+            summary=message,
+            reason="The scanner did not have enough memory to analyze this repository.",
+            suggestion="Ask the backend administrator to increase the scanner's Java heap or available memory, then retry.",
+        )
+    if "newer java runtime" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="SonarScanner Java version is incompatible",
+            summary=message,
+            reason="The installed Java runtime is older than the version required by SonarScanner.",
+            suggestion="Ask the backend administrator to upgrade Java or use a compatible SonarScanner version.",
+        )
+    if "supported source files" in lowered:
+        return deployment_failure(
+            source="sonarqube",
+            stage="security_scan",
+            title="No supported source files were found",
+            summary=message,
+            reason="SonarScanner could not find files eligible for analysis in the checked-out repository.",
+            suggestion="Verify the repository contains source code and that SonarQube exclusions are not filtering it all out.",
+        )
+    return deployment_failure(
+        source="sonarqube",
+        stage="security_scan",
+        title="SonarQube analysis could not complete",
+        summary=message,
+        reason="SonarScanner or the SonarQube API returned an analysis error.",
+        suggestion="Review the reason above and the SonarQube analysis link when available, then retry after correcting the reported problem.",
     )
 
 
-COMMIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+def sonarqube_gate_failure(scan_result: Any) -> dict[str, Any]:
+    failed_conditions = [
+        condition
+        for condition in scan_result.conditions
+        if condition.get("status") != "OK"
+    ]
+    if failed_conditions:
+        condition = failed_conditions[0]
+        metric = str(condition.get("metric", "quality metric")).replace("_", " ")
+        actual = condition.get("actual_value")
+        threshold = condition.get("error_threshold")
+        reason = f"The failing metric was {metric}"
+        if actual is not None:
+            reason += f" with an actual value of {actual}"
+        if threshold is not None:
+            reason += f" against the required threshold {threshold}"
+        reason += "."
+    else:
+        reason = "SonarQube returned a failing Quality Gate result without condition details."
+    return deployment_failure(
+        source="sonarqube",
+        stage="security_scan",
+        title="SonarQube Quality Gate failed",
+        summary=str(scan_result.error or "The code did not satisfy the configured Quality Gate."),
+        reason=reason,
+        suggestion="Fix the failed conditions or listed issues, push a new commit, and redeploy.",
+        details={
+            "quality_gate": scan_result.quality_gate,
+            "failed_condition_count": len(failed_conditions),
+            "issue_count": len(scan_result.issues),
+        },
+    )
 
 
-def _run_git(work_dir: str, *arguments: str, timeout: int = 60) -> str:
+def pipeline_failure(error: Exception, stage: str) -> dict[str, Any]:
+    if isinstance(error, KubernetesDeploymentError):
+        is_build = stage.startswith("build")
+        return deployment_failure(
+            source="kubernetes",
+            stage="image_build" if is_build else "application_deployment",
+            title="Kubernetes image build failed" if is_build else "Kubernetes deployment failed",
+            summary=error.summary,
+            reason=error.reason,
+            suggestion=(
+                "Check the repository Dockerfile and build configuration, then retry. "
+                "If the service or cluster is unavailable, contact the Kubernetes administrator."
+                if is_build
+                else "Check the container port, health endpoint, environment variables, and resource settings. "
+                "Contact the Kubernetes administrator if the cluster rejected the manifest."
+            ),
+            details=error.details,
+        )
+    if isinstance(error, subprocess.TimeoutExpired):
+        timeout = error.timeout
+        return deployment_failure(
+            source="git",
+            stage="source_checkout",
+            title="Repository preparation timed out",
+            summary=f"Git did not finish within {timeout} seconds.",
+            reason="The repository may be large, use Git LFS, or the GitHub connection may be slow.",
+            suggestion="Retry once. If it repeats, increase GIT_CLONE_TIMEOUT_SECONDS and GIT_CHECKOUT_TIMEOUT_SECONDS.",
+            details={"timeout_seconds": timeout},
+        )
+
+    message = str(error)
+    if "dockerfile" in message.lower():
+        return deployment_failure(
+            source="backend",
+            stage="source_inspection",
+            title="Dockerfile preparation failed",
+            summary=message,
+            reason="The backend could not locate or prepare the Dockerfile needed for the image build.",
+            suggestion="Add a valid Dockerfile to the repository, commit it, and redeploy.",
+        )
+    if stage == "cloning":
+        return deployment_failure(
+            source="git",
+            stage="source_checkout",
+            title="Repository preparation failed",
+            summary=message[:1000] or "The repository could not be prepared.",
+            reason="GitHub access, the selected commit, or local checkout failed before analysis began.",
+            suggestion="Verify repository access and the deployment branch, then retry.",
+        )
+    return deployment_failure(
+        source="backend",
+        stage=stage,
+        title="Deployment orchestration failed",
+        summary="The backend could not complete this deployment stage.",
+        reason="An unexpected backend error occurred. Internal details were withheld for safety.",
+        suggestion="Retry once. If it repeats, give the deployment ID and failed stage to the platform administrator.",
+    )
+
+
+def _run_git(
+    work_dir: str,
+    *arguments: str,
+    timeout: int = GIT_CHECKOUT_TIMEOUT_SECONDS,
+) -> str:
     result = subprocess.run(
         ["git", "-C", work_dir, *arguments],
         capture_output=True,
@@ -303,6 +389,41 @@ def resolve_public_branch(repo_url: str, branch: str) -> str:
     return commit_sha
 
 
+def _safe_git_log_text(value: str | None, *secrets: str | None) -> str:
+    """Bound and redact Git output before writing it to VM logs."""
+    text = (value or "").strip()
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(https?://)[^/@\s]+@", r"\1[REDACTED]@", text)
+    lines = [line[:500] for line in text.splitlines() if line.strip()]
+    if len(lines) > 100:
+        omitted = len(lines) - 100
+        lines = [*lines[:50], f"... {omitted} Git output lines omitted ...", *lines[-50:]]
+    return " | ".join(lines) or "[no output]"
+
+
+def _safe_repository_label(repo_url: str) -> str:
+    """Return a useful repository URL for logs without embedded credentials."""
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1[REDACTED]@", repo_url)[:500]
+
+
+def _log_checkout_summary(work_dir: str) -> None:
+    file_count = 0
+    extension_counts: dict[str, int] = {}
+    for root, directory_names, file_names in os.walk(work_dir):
+        directory_names[:] = [name for name in directory_names if name != ".git"]
+        for file_name in file_names:
+            file_count += 1
+            extension = os.path.splitext(file_name)[1].lower() or "[no extension]"
+            extension_counts[extension] = extension_counts.get(extension, 0) + 1
+    print(
+        f"  [git] checkout summary path={work_dir} files={file_count} "
+        f"extensions={dict(sorted(extension_counts.items()))}",
+        flush=True,
+    )
+
+
 def clone_repository(
     repo_url: str,
     work_dir: str,
@@ -314,7 +435,14 @@ def clone_repository(
     """Clone public or GitHub App repository without putting credentials in argv."""
     environment = os.environ.copy()
     askpass_path: str | None = None
+    token: str | None = None
     try:
+        print(
+            f"  [git] clone starting repository={_safe_repository_label(repo_url)} "
+            f"destination={work_dir} private={installation_id is not None} "
+            f"expected_commit={expected_commit_sha or '[not supplied]'}",
+            flush=True,
+        )
         if installation_id is not None:
             if repository_id is None:
                 raise RuntimeError("GitHub repository identity is incomplete")
@@ -339,12 +467,18 @@ def clone_repository(
                 "BUETPAAS_GIT_TOKEN": token,
             })
         result = subprocess.run(
-            ["git", "clone", "--no-checkout", "--filter=blob:none", repo_url, work_dir],
+            ["git", "clone", "--no-checkout", repo_url, work_dir],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=GIT_CLONE_TIMEOUT_SECONDS,
             shell=False,
             env=environment,
+        )
+        print(
+            f"  [git] clone finished exit_code={result.returncode} "
+            f"stdout={_safe_git_log_text(result.stdout, token)} "
+            f"stderr={_safe_git_log_text(result.stderr, token)}",
+            flush=True,
         )
         if result.returncode != 0:
             message = result.stderr.lower()
@@ -356,20 +490,43 @@ def clone_repository(
         if not COMMIT_SHA_PATTERN.fullmatch(expected_commit_sha):
             raise RuntimeError("Invalid expected commit SHA")
         target = expected_commit_sha.lower()
+        print(f"  [git] checkout starting target={target}", flush=True)
         checkout = subprocess.run(
             ["git", "-C", work_dir, "checkout", "--detach", target],
-            capture_output=True, text=True, timeout=60, shell=False, env=environment,
+            capture_output=True, text=True, timeout=GIT_CHECKOUT_TIMEOUT_SECONDS,
+            shell=False, env=environment,
+        )
+        print(
+            f"  [git] checkout finished exit_code={checkout.returncode} "
+            f"stdout={_safe_git_log_text(checkout.stdout, token)} "
+            f"stderr={_safe_git_log_text(checkout.stderr, token)}",
+            flush=True,
         )
         if checkout.returncode != 0:
+            print(f"  [git] target missing locally; fetching target={target}", flush=True)
             fetch = subprocess.run(
                 ["git", "-C", work_dir, "fetch", "--depth", "1", "origin", target],
-                capture_output=True, text=True, timeout=60, shell=False, env=environment,
+                capture_output=True, text=True, timeout=GIT_CLONE_TIMEOUT_SECONDS,
+                shell=False, env=environment,
+            )
+            print(
+                f"  [git] fetch finished exit_code={fetch.returncode} "
+                f"stdout={_safe_git_log_text(fetch.stdout, token)} "
+                f"stderr={_safe_git_log_text(fetch.stderr, token)}",
+                flush=True,
             )
             if fetch.returncode != 0:
                 raise RuntimeError("Requested commit is no longer fetchable from GitHub")
             checkout = subprocess.run(
                 ["git", "-C", work_dir, "checkout", "--detach", target],
-                capture_output=True, text=True, timeout=60, shell=False, env=environment,
+                capture_output=True, text=True, timeout=GIT_CHECKOUT_TIMEOUT_SECONDS,
+                shell=False, env=environment,
+            )
+            print(
+                f"  [git] checkout retry finished exit_code={checkout.returncode} "
+                f"stdout={_safe_git_log_text(checkout.stdout, token)} "
+                f"stderr={_safe_git_log_text(checkout.stderr, token)}",
+                flush=True,
             )
             if checkout.returncode != 0:
                 raise RuntimeError("Requested commit could not be checked out")
@@ -377,9 +534,31 @@ def clone_repository(
             ["git", "-C", work_dir, "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=30, shell=False, env=environment,
         )
+        print(
+            f"  [git] HEAD verification exit_code={verified.returncode} "
+            f"resolved_head={_safe_git_log_text(verified.stdout, token)} "
+            f"stderr={_safe_git_log_text(verified.stderr, token)}",
+            flush=True,
+        )
         if verified.returncode != 0 or verified.stdout.strip().lower() != target:
             raise RuntimeError("Checked-out commit does not match the requested SHA")
+        _log_checkout_summary(work_dir)
         return target
+    except subprocess.TimeoutExpired as exc:
+        print(
+            f"  [git] operation timed out timeout={exc.timeout} "
+            f"command={_safe_git_log_text(str(exc.cmd), token)} "
+            f"stdout={_safe_git_log_text(exc.stdout.decode(errors='replace') if isinstance(exc.stdout, bytes) else exc.stdout, token)} "
+            f"stderr={_safe_git_log_text(exc.stderr.decode(errors='replace') if isinstance(exc.stderr, bytes) else exc.stderr, token)}",
+            flush=True,
+        )
+        raise RuntimeError("Git operation timed out") from exc
+    except OSError as exc:
+        print(
+            f"  [git] operation could not start error={_safe_git_log_text(str(exc), token)}",
+            flush=True,
+        )
+        raise RuntimeError("Git operation could not start") from exc
     finally:
         environment.pop("BUETPAAS_GIT_TOKEN", None)
         if askpass_path:
@@ -393,7 +572,7 @@ def build_and_deploy(
     deployment_id: str,
     project_id: str,
     repo_url: str,
-    port: int,
+    port: int | None = None,
     env_vars: dict | None = None,
     expected_commit_sha: str | None = None,
     project_name: str | None = None,
@@ -403,18 +582,49 @@ def build_and_deploy(
     branch: str = "main",
 ):
     work_dir  = f"/tmp/buetpaas_{deployment_id}"
-    image_tag = f"buetpaas/{project_id}:latest"
+    current_stage = "queued"
 
-    def set_status(status: str, error: str = None, url: str = None):
+    def set_status(
+        status: str,
+        error: str | None = None,
+        url: str | None = None,
+        failure: dict[str, Any] | None = None,
+    ):
         """Updates deployment document and parent project status."""
+        nonlocal current_stage
+        if status == current_stage and error is None and url is None:
+            return
+        previous_stage = current_stage
+        current_stage = status
+        messages = {
+            "cloning": "Fetching source from GitHub",
+            "security_scan_running": "Running the SonarQube quality gate",
+            "security_scan_passed": "Security quality gate passed",
+            "build_queued": "Build is queued on the Kubernetes VM",
+            "build_started": "Kubernetes is building and pushing the image",
+            "build_done": "Image build completed",
+            "deploy_queued": "Deployment is queued on the Kubernetes VM",
+            "deploy_started": "Kubernetes is starting the application",
+            "running": "Deployment is live",
+            "failed": "Deployment failed",
+            "security_scan_failed": "Security quality gate failed",
+            "security_scan_error": "Security scan could not complete",
+        }
+        error_summary = failure.get("summary") if failure else error
+        fields = {
+            "status": status,
+            "current_stage": status,
+            "status_message": failure.get("title") if failure else messages.get(status, status.replace("_", " ").title()),
+            "error_summary": error_summary,
+            "failure": failure,
+            "public_url": url,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        if status in {"failed", "security_scan_failed", "security_scan_error"}:
+            fields["failed_stage"] = previous_stage
         deployments_col().update_one(
             {"deployment_id": deployment_id},
-            {"$set": {
-                "status":        status,
-                "error_summary": error,
-                "public_url":    url,
-                "updated_at":    datetime.now(timezone.utc)
-            }}
+            {"$set": fields}
         )
         projects_col().update_one(
             {"project_id": project_id},
@@ -451,13 +661,14 @@ def build_and_deploy(
         )
         projects_col().update_one(
             {"project_id": project_id},
-            {"$set": {"last_deployed_sha": commit_sha, "deploy_branch": branch}},
+            {"$set": {"deploy_branch": branch}},
         )
 
         try:
             sonar_settings = SonarSettings.from_env()
         except ValueError as exc:
             error = f"Invalid SonarQube configuration: {exc}"
+            failure = sonarqube_error_failure(SonarQubeError(error))
             set_security_scan(
                 commit_sha=commit_sha,
                 status="error",
@@ -466,7 +677,7 @@ def build_and_deploy(
                 completed_at=datetime.now(timezone.utc),
                 error=error,
             )
-            set_status("security_scan_error", error=error)
+            set_status("security_scan_error", error=error, failure=failure)
             return
         if sonar_settings.enabled:
             scan_started_at = datetime.now(timezone.utc)
@@ -488,12 +699,14 @@ def build_and_deploy(
                     commit_sha=commit_sha,
                 )
             except SonarQubeError as exc:
+                failure = sonarqube_error_failure(exc)
                 set_security_scan(
                     status="error",
                     completed_at=datetime.now(timezone.utc),
                     error=str(exc),
+                    diagnostics=exc.diagnostics,
                 )
-                set_status("security_scan_error", error=str(exc))
+                set_status("security_scan_error", error=str(exc), failure=failure)
                 return
             except Exception:
                 # Fail closed without returning an internal traceback or environment data.
@@ -503,7 +716,15 @@ def build_and_deploy(
                     completed_at=datetime.now(timezone.utc),
                     error=error,
                 )
-                set_status("security_scan_error", error=error)
+                failure = deployment_failure(
+                    source="sonarqube",
+                    stage="security_scan",
+                    title="Security scan could not complete",
+                    summary=error,
+                    reason="An unexpected error occurred while coordinating the SonarQube scan.",
+                    suggestion="Retry once. If it repeats, give the deployment ID to the backend administrator.",
+                )
+                set_status("security_scan_error", error=error, failure=failure)
                 return
 
             set_security_scan(
@@ -514,11 +735,17 @@ def build_and_deploy(
                 scanner_exit_code=scan_result.scanner_exit_code,
                 conditions=scan_result.conditions,
                 issues=scan_result.issues,
+                diagnostics=scan_result.diagnostics,
                 completed_at=datetime.now(timezone.utc),
                 error=scan_result.error,
             )
             if not scan_result.success:
-                set_status("security_scan_failed", error=scan_result.error)
+                failure = sonarqube_gate_failure(scan_result)
+                set_status(
+                    "security_scan_failed",
+                    error=scan_result.error,
+                    failure=failure,
+                )
                 return
             set_status("security_scan_passed")
         else:
@@ -531,76 +758,154 @@ def build_and_deploy(
                 error=None,
             )
 
-        set_status("building")
-
-        if pack_available():
-            print(f"  [{deployment_id[:8]}] Using pack build (CNB)")
-            r = subprocess.run(
-                ["pack", "build", image_tag,
-                 "--path", work_dir,
-                 "--builder", PACK_BUILDER],
-                capture_output=True, text=True, timeout=600
-            )
-            if r.returncode != 0:
-                raise RuntimeError(f"pack build failed:\n\n{r.stderr.strip()}")
-
-        else:
-            dockerfile_dir = find_dockerfile(work_dir)
-            if dockerfile_dir:
-                print(f"  [{deployment_id[:8]}] Using docker build")
-                r = subprocess.run(
-                    ["docker", "build", "-t", image_tag, dockerfile_dir],
-                    capture_output=True, text=True, timeout=300
-                )
-                if r.returncode != 0:
-                    raise RuntimeError(f"docker build failed:\n\n{r.stderr.strip()}")
-            else:
-                raise RuntimeError(
-                    "No Dockerfile found anywhere in the repo and pack CLI is not installed.\n\n"
-                    "Fix: add a Dockerfile to your repo (root or a subfolder like server/, app/, backend/).\n"
-                    "The Dockerfile must have an EXPOSE instruction (e.g. EXPOSE 8000)."
-                )
-
-        # ── 3. Detect container port from Dockerfile ────────────
         dockerfile_dir = find_dockerfile(work_dir)
-        container_port = parse_expose_port(dockerfile_dir) if dockerfile_dir else DEFAULT_CONTAINER_PORT
-        subprocess.run(["docker", "stop", project_id], capture_output=True)
-        subprocess.run(["docker", "rm",   project_id], capture_output=True)
-        time.sleep(1)   # give OS time to release the port binding
-
-        # ── 5. Run ──────────────────────────────────────────────
-        set_status("starting")
-        # Build docker run command — inject env vars if provided
-        docker_cmd = [
-            "docker", "run", "-d",
-            "--name", project_id,
-            "--network", DOCKER_NETWORK,    # ensure container is on the same network as other containers
-            "-p", f"{port}:{container_port}",
-            "--restart", "unless-stopped",
-        ]
-        if env_vars:
-            for key, value in env_vars.items():
-                docker_cmd += ["-e", f"{key}={value}"]
-        docker_cmd.append(image_tag)
-
-        r = subprocess.run(
-            docker_cmd,
-            capture_output=True, text=True, timeout=30
+        if not dockerfile_dir:
+            raise RuntimeError("No Dockerfile was found in the repository")
+        relative_dir = os.path.relpath(dockerfile_dir, work_dir)
+        dockerfile_path = (
+            "Dockerfile" if relative_dir == "." else f"{relative_dir}/Dockerfile"
         )
-        if r.returncode != 0:
-            raise RuntimeError(f"docker run failed:\n\n{r.stderr.strip()}")
+        container_port = parse_expose_port(dockerfile_dir)
+        if not container_port:
+            container_port = KUBERNETES_DEFAULT_CONTAINER_PORT
+        projects_col().update_one(
+            {"project_id": project_id},
+            {"$set": {
+                "dockerfile_path": dockerfile_path,
+                "container_port": container_port,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+        project = projects_col().find_one({"project_id": project_id})
+        deployment = deployments_col().find_one({"deployment_id": deployment_id})
+        if not project or not deployment:
+            raise RuntimeError("Deployment state disappeared before Kubernetes submission")
+        deployer_config = build_deployer_config(project, deployment)
+        resources = {
+            key: deployer_config[key]
+            for key in (
+                "replicas", "cpu_request", "cpu_limit",
+                "memory_request", "memory_limit",
+            )
+        }
+        deployments_col().update_one(
+            {"deployment_id": deployment_id},
+            {"$set": {
+                "dockerfile_path": dockerfile_path,
+                "container_port": container_port,
+                "image_destination": deployer_config["image"],
+                "resources": resources,
+            }},
+        )
 
-        wait_for_container_ready(project_id, port)
-        url = get_or_create_tunnel(port, project_id)
-        set_status("running", url=url)
+        set_status("build_queued")
+        kube = KubernetesService()
+        github_token = None
+        if github_installation_id is not None:
+            github_token = GitHubAppService(
+                GitHubAppSettings.from_env(require_complete=True)
+            ).create_installation_token(github_installation_id, github_repo_id)
+        build_response = kube.start_build(deployer_config, github_token)
+        github_token = None
+        deployments_col().update_one(
+            {"deployment_id": deployment_id},
+            {"$set": {
+                "deployer.namespace": deployer_config["namespace"],
+                "deployer.build_reference": build_response.get("build_id"),
+            }},
+        )
+
+        build_status_map = {
+            "queued": "build_queued",
+            "started": "build_started",
+            "completed": "build_done",
+        }
+        kube.wait_for_status(
+            deployer_config, "build",
+            float(os.getenv("KUBERNETES_BUILD_TIMEOUT", "1800")),
+            lambda result: set_status(build_status_map[result["status"]]),
+        )
+
+        set_status("deploy_queued")
+        deploy_response = kube.start_deploy(deployer_config)
+        deployments_col().update_one(
+            {"deployment_id": deployment_id},
+            {"$set": {"deployer.deploy_reference": deploy_response.get("deploy_id")}},
+        )
+        deploy_status_map = {
+            "queued": "deploy_queued",
+            "started": "deploy_started",
+            "running": "running",
+        }
+        final_result = kube.wait_for_status(
+            deployer_config, "deploy",
+            float(os.getenv("KUBERNETES_DEPLOY_TIMEOUT", "600")),
+            lambda result: set_status(
+                deploy_status_map[result["status"]], url=result.get("url")
+            ),
+        )
+        url = final_result.get("url")
+        projects_col().update_one(
+            {"project_id": project_id},
+            {"$set": {
+                "last_deployed_sha": commit_sha,
+                "latest_remote_sha": commit_sha,
+                "public_url": url,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
         print(f"  [{deployment_id[:8]}] ✓ Running at {url}")
 
       except Exception as exc:
-        print(f"  [{deployment_id[:8]}] ✗ FAILED: {exc}")
-        set_status("failed", error=str(exc))
+        failure = pipeline_failure(exc, current_stage)
+        print(
+            f"  [{deployment_id[:8]}] ✗ FAILED at {failure['stage']}: "
+            f"{failure['summary']}"
+        )
+        set_status("failed", error=failure["summary"], failure=failure)
 
       finally:
         safe_rmtree(work_dir)
+
+
+def resume_incomplete_deployments() -> None:
+    """Restart interrupted orchestration from MongoDB after a backend restart."""
+    active_statuses = [
+        "queued", "cloning", "security_scan_running", "security_scan_passed",
+        "build_queued", "build_started", "build_done",
+        "deploy_queued", "deploy_started",
+    ]
+    for deployment in deployments_col().find({"status": {"$in": active_statuses}}):
+        project = projects_col().find_one({"project_id": deployment["project_id"]})
+        if not project:
+            continue
+        deployments_col().update_one(
+            {"deployment_id": deployment["deployment_id"]},
+            {"$set": {
+                "status": "queued",
+                "status_message": "Resuming after backend restart",
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+        thread = threading.Thread(
+            target=build_and_deploy,
+            args=(
+                deployment["deployment_id"],
+                project["project_id"],
+                project["repo_url"],
+                None,
+                project.get("env_vars", {}),
+                deployment.get("commit_sha"),
+                project.get("project_name"),
+                project.get("github_installation_id"),
+                project.get("github_repo_id"),
+                project.get("github_full_name"),
+                project.get("deploy_branch", "main"),
+            ),
+            daemon=True,
+            name=f"resume-{deployment['deployment_id']}",
+        )
+        thread.start()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -614,6 +919,7 @@ async def lifespan(app: FastAPI):
         )
     init_indexes()
     GitHubAppSettings.from_env(require_complete=True)
+    resume_incomplete_deployments()
     yield
 
 
@@ -651,10 +957,11 @@ class ProjectCreate(BaseModel):
     repo_url: str | None = None
     user_id: str | None = None  # accepted for legacy clients, never trusted
     project_name: str = "my-project"
-    env_vars:     dict[str, str] = {}
+    instance_size: Literal["small", "medium", "large"] = "small"
+    env_vars: dict[str, str] = Field(default_factory=dict)
 class ProjectResponse(BaseModel):
     project_id:    str
-    deployment_id: str
+    deployment_id: str | None = None
     message:       str
 
 
@@ -671,6 +978,7 @@ def create_user(body: UserCreate):
     Document stored in users collection:
     {
         user_id:        "2105085"
+        namespace:      "2105085"
         name:           "Suprio Paul"
         email:          "2105085@cse.buet.ac.bd"
         password_hash:  "sha256_hashed_string"   ← never store plain password
@@ -692,8 +1000,22 @@ def create_user(body: UserCreate):
             detail=f"Email {body.email} is already registered."
         )
 
+    try:
+        namespace = kubernetes_name(body.user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    try:
+        KubernetesService().create_namespace(namespace)
+    except KubernetesDeploymentError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not provision the user's Kubernetes namespace: {exc}",
+        ) from None
+
     users_col().insert_one({
         "user_id":        body.user_id,
+        "namespace":      namespace,
         "name":           body.name,
         "email":          body.email,
         "password_hash":  hash_password(body.password),
@@ -704,7 +1026,8 @@ def create_user(body: UserCreate):
     return {
         "message":  "User registered successfully.",
         "user_id":  body.user_id,
-        "name":     body.name
+        "name":     body.name,
+        "namespace": namespace,
     }
 
 
@@ -833,7 +1156,6 @@ def create_project(
             "github_full_name": repository["full_name"],
             "github_installation_id": body.github_installation_id,
             "github_access_status": "active",
-            "auto_deploy": True,
         }
     else:
         if not body.repo_url:
@@ -842,38 +1164,39 @@ def create_project(
         commit_sha = resolve_public_branch(repo_url, body.deploy_branch)
         github_fields = {
             "github_access_status": "legacy_public",
-            "auto_deploy": False,
         }
 
-    with _port_lock:
-        port = find_free_port()
-        project = {
-            "project_id": project_id,
-            "user_id": user["user_id"],
-            "project_name": body.project_name,
-            "repo_url": repo_url,
-            "env_vars": body.env_vars,
-            "port": port,
-            "deploy_branch": body.deploy_branch,
-            "current_status": "queued",
-            "created_at": now,
-            **github_fields,
-        }
-        projects_col().insert_one(project)
-
-    deployment, _ = queue_deployment(
-        project,
-        commit_sha,
-        body.deploy_branch,
-        "initial",
-        worker=build_and_deploy,
-        background_tasks=bg,
-    )
+    app_name = kubernetes_name(body.project_name)
+    namespace = kubernetes_name(user.get("namespace") or user["user_id"])
+    if projects_col().find_one({"namespace": namespace, "app_name": app_name}):
+        raise HTTPException(
+            status_code=409,
+            detail="A project with this application name already exists",
+        )
+    project = {
+        "project_id": project_id,
+        "user_id": user["user_id"],
+        "project_name": body.project_name,
+        "app_name": app_name,
+        "namespace": namespace,
+        "repo_url": repo_url,
+        "env_vars": body.env_vars,
+        "instance_size": body.instance_size,
+        "deploy_branch": body.deploy_branch,
+        "latest_remote_sha": commit_sha,
+        "last_deployed_sha": None,
+        "last_commit_checked_at": now,
+        "current_status": "not_deployed",
+        "created_at": now,
+        "updated_at": now,
+        **github_fields,
+    }
+    projects_col().insert_one(project)
 
     return {
         "project_id":    project_id,
-        "deployment_id": deployment["deployment_id"],
-        "message": f"Build queued. Poll /api/v1/deployments/{deployment['deployment_id']} for status."
+        "deployment_id": None,
+        "message": "Project created. Deploy the latest commit when ready."
     }
 
 
@@ -912,7 +1235,10 @@ def list_projects(user: dict = Depends(require_user)):
                 "status":         "$deployments.status",
                 "public_url":     "$deployments.public_url",
                 "error_summary":  "$deployments.error_summary",
-                "port":           "$deployments.port",
+                "failure":        "$deployments.failure",
+                "failed_stage":   "$deployments.failed_stage",
+                "status_message": "$deployments.status_message",
+                "instance_size":  1,
                 "deployed_at":    "$deployments.deployed_at"
             }
         }
@@ -942,34 +1268,27 @@ def get_project(project_id: str, user: dict = Depends(require_user)):
 def delete_project(
     project_id: str, request: Request, user: dict = Depends(require_user)
 ):
-    """Stop and remove the running container for a project."""
+    """Tear down a project's Kubernetes resources and permanently delete it."""
     enforce_same_origin(request)
-    if not projects_col().find_one({"project_id": project_id, "user_id": user["user_id"]}):
+    project = projects_col().find_one(
+        {"project_id": project_id, "user_id": user["user_id"]}
+    )
+    if not project:
         raise HTTPException(status_code=404, detail="Project not found.")
-    result = subprocess.run(
-        ["docker", "rm", "-f", project_id],
-        capture_output=True, text=True
-    )
-    deployments_col().update_many(
-        {"project_id": project_id},
-        {"$set": {"status": "stopped", "public_url": None}}
-    )
-    projects_col().update_one(
-        {"project_id": project_id},
-        {"$set": {"current_status": "stopped"}}
-    )
-    tunnels_col().delete_many({"project_id": project_id})
-    return {
-        "message":       f"Project {project_id} stopped.",
-        "docker_output": result.stdout
-    }
 
+    try:
+        KubernetesService().delete_deployment(
+            namespace=project["namespace"], app_name=project["app_name"]
+        )
+    except KubernetesDeploymentError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not tear down the Kubernetes resources: {exc}",
+        ) from None
 
-@app.delete("/api/v1/tunnels")
-def stop_tunnels_endpoint(request: Request, user: dict = Depends(require_user)):
-    enforce_same_origin(request)
-    stop_all_tunnels()
-    return {"message": "All tunnels stopped and tunnel records cleared."}
+    deployments_col().delete_many({"project_id": project_id})
+    projects_col().delete_one({"project_id": project_id})
+    return {"message": f"Project {project_id} deleted."}
 
 
 @app.get("/api/v1/deployments/{deployment_id}")
@@ -984,6 +1303,249 @@ def get_deployment(deployment_id: str, user: dict = Depends(require_user)):
     return doc
 
 
+@app.get("/api/v1/deployments/{deployment_id}/events")
+async def deployment_events(deployment_id: str, user: dict = Depends(require_user)):
+    project_ids = projects_col().distinct("project_id", {"user_id": user["user_id"]})
+    if not deployments_col().find_one({
+        "deployment_id": deployment_id, "project_id": {"$in": project_ids}
+    }):
+        raise HTTPException(status_code=404, detail="Deployment not found.")
+
+    async def stream():
+        previous = None
+        while True:
+            document = await asyncio.to_thread(
+                deployments_col().find_one,
+                {"deployment_id": deployment_id},
+                {"_id": 0},
+            )
+            if not document:
+                yield "event: error\ndata: {\"detail\":\"Deployment removed\"}\n\n"
+                return
+            payload = json.dumps(document, default=str, separators=(",", ":"))
+            if payload != previous:
+                yield f"data: {payload}\n\n"
+                previous = payload
+            if document.get("status") in {
+                "running", "failed", "security_scan_failed",
+                "security_scan_error", "stopped",
+            }:
+                return
+            yield ": keepalive\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+DEPLOYMENT_TERMINAL_STATUSES = {
+    "running", "failed", "security_scan_failed", "security_scan_error", "stopped",
+}
+NO_KUBERNETES_JOB_STATUSES = {
+    "queued", "cloning", "security_scan_running", "security_scan_passed",
+    "security_scan_failed", "security_scan_error",
+}
+
+_ANSI_COLOR_RE = re.compile(r"(?:\x1b)?\[\d+(?:;\d+)*m")
+_LOG_NOISE_RES = [
+    re.compile(r"Retrieving image manifest"),
+    re.compile(r"Returning cached image manifest"),
+    re.compile(r"Resolved base name .* to "),
+    re.compile(r"Executing 0 build triggers"),
+]
+
+
+def _clean_log_lines(lines: list[str]) -> list[str]:
+    """Strip ANSI color codes, drop known-noisy Kaniko chatter, and collapse
+    consecutive duplicate lines so the log stream reads as a build narrative
+    instead of a raw firehose."""
+    cleaned: list[str] = []
+    previous: str | None = None
+    repeat_count = 0
+
+    def flush():
+        if previous is None:
+            return
+        cleaned.append(f"{previous} (×{repeat_count})" if repeat_count > 1 else previous)
+
+    for raw_line in lines:
+        line = _ANSI_COLOR_RE.sub("", raw_line).rstrip()
+        if not line or any(pattern.search(line) for pattern in _LOG_NOISE_RES):
+            continue
+        if line == previous:
+            repeat_count += 1
+            continue
+        flush()
+        previous, repeat_count = line, 1
+    flush()
+    return cleaned
+
+
+@app.get("/api/v1/deployments/{deployment_id}/logs")
+async def deployment_logs(deployment_id: str, user: dict = Depends(require_user)):
+    project_ids = projects_col().distinct("project_id", {"user_id": user["user_id"]})
+    deployment = deployments_col().find_one(
+        {"deployment_id": deployment_id, "project_id": {"$in": project_ids}},
+        {"_id": 0},
+    )
+    if not deployment:
+        raise HTTPException(status_code=404, detail="Deployment not found.")
+    project = projects_col().find_one({"project_id": deployment["project_id"]}, {"_id": 0})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    namespace = kubernetes_name(str(project.get("namespace") or project["user_id"]))
+    app_name = kubernetes_name(project.get("app_name") or project["project_name"])
+    kube = KubernetesService()
+    sent_lengths: dict[tuple[str, str, str], int] = {}
+    pending_line: dict[tuple[str, str, str], str] = {}
+
+    def _new_chunks(source: str) -> list[dict[str, str]]:
+        """Fetch one log snapshot from the deployer, keep only newly appended
+        text, and emit it as cleaned, complete lines (holding back any
+        trailing partial line until it's completed on a later poll)."""
+        try:
+            if source == "build":
+                result = kube.get_build_logs(app_name, namespace)
+                entries = [
+                    (entry.get("pod_name", ""), entry.get("container", ""), entry.get("logs"))
+                    for entry in result.get("logs", [])
+                ]
+            else:
+                result = kube.get_deploy_logs(app_name, namespace)
+                entries = [
+                    (entry.get("pod_name", ""), container.get("container", ""), container.get("logs"))
+                    for entry in result.get("logs", [])
+                    for container in entry.get("containers", [])
+                ]
+        except KubernetesDeploymentError as exc:
+            print(f"  [{deployment_id[:8]}] {source} log fetch failed: {exc}")
+            return []
+
+        chunks = []
+        for pod, container, text in entries:
+            text = text or ""
+            key = (source, pod, container)
+            previous_len = sent_lengths.get(key, 0)
+            if len(text) <= previous_len:
+                continue
+            sent_lengths[key] = len(text)
+
+            buffered = pending_line.get(key, "") + text[previous_len:]
+            *complete_lines, remainder = buffered.split("\n")
+            pending_line[key] = remainder
+
+            cleaned_lines = _clean_log_lines(complete_lines)
+            if cleaned_lines:
+                chunks.append({
+                    "source": source,
+                    "pod": pod,
+                    "container": container,
+                    "text": "\n".join(cleaned_lines) + "\n",
+                })
+        return chunks
+
+    def _flush_pending() -> list[dict[str, str]]:
+        """Emit any trailing partial lines once the job has finished."""
+        chunks = []
+        for (source, pod, container), remainder in pending_line.items():
+            cleaned_lines = _clean_log_lines([remainder]) if remainder else []
+            if cleaned_lines:
+                chunks.append({
+                    "source": source,
+                    "pod": pod,
+                    "container": container,
+                    "text": "\n".join(cleaned_lines) + "\n",
+                })
+        return chunks
+
+    async def stream():
+        poll_interval = float(os.getenv("KUBERNETES_LOG_POLL_INTERVAL", "2"))
+        while True:
+            document = await asyncio.to_thread(
+                deployments_col().find_one,
+                {"deployment_id": deployment_id},
+                {"_id": 0},
+            )
+            if not document:
+                yield "event: error\ndata: {\"detail\":\"Deployment removed\"}\n\n"
+                return
+            status = document.get("status")
+
+            if status not in NO_KUBERNETES_JOB_STATUSES:
+                chunks = await asyncio.to_thread(_new_chunks, "build")
+                chunks += await asyncio.to_thread(_new_chunks, "deploy")
+                for chunk in chunks:
+                    yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
+                if not chunks:
+                    yield ": keepalive\n\n"
+            else:
+                yield ": keepalive\n\n"
+
+            if status in DEPLOYMENT_TERMINAL_STATUSES:
+                for chunk in _flush_pending():
+                    yield f"data: {json.dumps(chunk, separators=(',', ':'))}\n\n"
+                return
+            await asyncio.sleep(poll_interval)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def resolve_project_head(project: dict) -> str:
+    branch = project.get("deploy_branch", "main")
+    if project.get("github_installation_id"):
+        return GitHubAppService(
+            GitHubAppSettings.from_env(require_complete=True)
+        ).resolve_branch_head(
+            project["github_installation_id"],
+            project["github_full_name"],
+            project["github_repo_id"],
+            branch,
+        )
+    return resolve_public_branch(project["repo_url"], branch)
+
+
+@app.post("/api/v1/projects/{project_id}/check-update")
+def check_project_update(
+    project_id: str, request: Request, user: dict = Depends(require_user)
+):
+    enforce_same_origin(request)
+    project = projects_col().find_one(
+        {"project_id": project_id, "user_id": user["user_id"]}
+    )
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    try:
+        latest = resolve_project_head(project)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    checked_at = datetime.now(timezone.utc)
+    projects_col().update_one(
+        {"project_id": project_id},
+        {"$set": {
+            "latest_remote_sha": latest,
+            "last_commit_checked_at": checked_at,
+            "updated_at": checked_at,
+        }},
+    )
+    deployed = project.get("last_deployed_sha")
+    return {
+        "project_id": project_id,
+        "branch": project.get("deploy_branch", "main"),
+        "last_deployed_sha": deployed,
+        "latest_remote_sha": latest,
+        "update_available": deployed != latest,
+        "checked_at": checked_at,
+    }
+
+
 @app.post("/api/v1/deployments/redeploy/{project_id}")
 def redeploy_project(
     project_id: str,
@@ -996,21 +1558,30 @@ def redeploy_project(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found.")
 
+    active = deployments_col().find_one({
+        "project_id": project_id,
+        "status": {"$in": [
+            "queued", "cloning", "security_scan_running",
+            "security_scan_passed", "build_queued", "build_started", "build_done",
+            "deploy_queued", "deploy_started",
+        ]},
+    })
+    if active:
+        raise HTTPException(status_code=409, detail="A deployment is already running")
     branch = project.get("deploy_branch", "main")
-    if project.get("github_installation_id"):
-        try:
-            commit_sha = GitHubAppService(
-                GitHubAppSettings.from_env(require_complete=True)
-            ).resolve_branch_head(
-                project["github_installation_id"],
-                project["github_full_name"],
-                project["github_repo_id"],
-                branch,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-    else:
-        commit_sha = resolve_public_branch(project["repo_url"], branch)
+    try:
+        commit_sha = resolve_project_head(project)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if project.get("last_deployed_sha") == commit_sha:
+        raise HTTPException(status_code=409, detail="The latest commit is already deployed")
+    projects_col().update_one(
+        {"project_id": project_id},
+        {"$set": {
+            "latest_remote_sha": commit_sha,
+            "last_commit_checked_at": datetime.now(timezone.utc),
+        }},
+    )
     deployment, _ = queue_deployment(
         project,
         commit_sha,
@@ -1021,6 +1592,7 @@ def redeploy_project(
     )
     return {
         "deployment_id": deployment["deployment_id"],
+        "commit_sha": commit_sha,
         "message":       "Redeployment triggered."
     }
 
@@ -1092,5 +1664,5 @@ async def sonarqube_health():
     return {"status": "ok", "sonarqube": result["status"]}
 
 
-app.include_router(create_github_router(build_and_deploy))
+app.include_router(create_github_router())
 app.include_router(create_security_router())
