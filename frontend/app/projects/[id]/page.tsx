@@ -10,6 +10,7 @@ import DeploymentHistory from "@/components/DeploymentHistory";
 import DeploymentFailurePanel from "@/components/DeploymentFailurePanel";
 import SecurityScanPanel from "@/components/SecurityScanPanel";
 import DeploymentLogsPanel from "@/components/DeploymentLogsPanel";
+import RuntimeSecurityPanel from "@/components/RuntimeSecurityPanel";
 import {
   getProject,
   getDeployment,
@@ -514,6 +515,14 @@ export default function ProjectDetailPage() {
                 )}
               </div>
             )}
+
+            {/* Runtime security events */}
+            <div className="bg-[#161616] border border-[#2a2a2a] rounded-2xl p-6">
+              <h2 className="font-mono font-bold text-white text-sm mb-5 uppercase tracking-wider">
+                Runtime Security
+              </h2>
+              <RuntimeSecurityPanel appName={project.app_name} />
+            </div>
 
             {/* Deployment history */}
             <div className="bg-[#161616] border border-[#2a2a2a] rounded-2xl p-6">

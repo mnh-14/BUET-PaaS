@@ -97,8 +97,23 @@ export interface Project {
   latest_remote_sha?: string | null;
   last_commit_checked_at?: string | null;
   current_status?: string;
+  app_name?: string;
   created_at: string;
   deployments: Deployment[];
+}
+
+export interface SecurityEvent {
+  alert_uuid?: string;
+  rule?: string;
+  priority?: string;
+  output?: string;
+  k8s_namespace?: string;
+  k8s_pod_name?: string;
+  target_kind?: "deployment" | "job" | null;
+  target_name?: string | null;
+  action_taken?: string;
+  event_time?: string;
+  received_at?: string;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -251,6 +266,15 @@ export async function deleteProject(project_id: string): Promise<void> {
     method: "DELETE",
   });
   return handleResponse(res);
+}
+
+// ─── Runtime security ────────────────────────────────────────────────────────
+
+/** Runtime security events for the signed-in student's own namespace. */
+export async function getSecurityEvents(limit = 50): Promise<SecurityEvent[]> {
+  const res = await apiFetch(`${BASE_URL}/api/v1/security/events?limit=${limit}`);
+  const data = await handleResponse<{ events: SecurityEvent[] }>(res);
+  return data.events;
 }
 
 // ─── Deployments ─────────────────────────────────────────────────────────────
