@@ -306,6 +306,21 @@ class KubernetesService:
             )
         return {**result, "raw_status": raw_status, "status": status_map[raw_status]}
 
+    @staticmethod
+    def _failure_error(result: dict[str, Any], operation: str) -> "KubernetesDeploymentError":
+        return KubernetesDeploymentError(
+            str(result.get("summary") or f"Kubernetes {operation} failed"),
+            reason=str(
+                result.get("reason")
+                or result.get("error")
+                or result.get("message")
+                or f"The Kubernetes {operation} reported failure."
+            ),
+            details=result.get("details")
+            if isinstance(result.get("details"), dict)
+            else {},
+        )
+
     def wait_for_status(
         self,
         config: dict[str, Any],
@@ -367,20 +382,7 @@ class KubernetesService:
                         operation, poll_number, failure_grace_seconds,
                     )
                 elif now - first_failed_at >= failure_grace_seconds:
-                    api_summary = result.get("summary")
-                    api_reason = result.get("reason")
-                    raise KubernetesDeploymentError(
-                        str(api_summary or f"Kubernetes {operation} failed"),
-                        reason=str(
-                            api_reason
-                            or result.get("error")
-                            or result.get("message")
-                            or f"The Kubernetes {operation} reported failure."
-                        ),
-                        details=result.get("details")
-                        if isinstance(result.get("details"), dict)
-                        else {},
-                    )
+                    raise self._failure_error(result, operation)
                 time.sleep(self.poll_interval)
                 continue
             if first_failed_at is not None:
@@ -402,6 +404,10 @@ class KubernetesService:
                 )
                 return result
             time.sleep(self.poll_interval)
+        if first_failed_at is not None and last_result and last_result.get("status") == "failed":
+            # The deadline ran out while a failure was still inside its grace
+            # period: report the real failure instead of a generic timeout.
+            raise self._failure_error(last_result, operation)
         reason = f"The {operation} did not reach a successful state within {timeout:g} seconds."
         details: dict[str, Any] = {"operation": operation, "timeout_seconds": timeout}
         if last_result:

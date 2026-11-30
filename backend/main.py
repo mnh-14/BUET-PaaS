@@ -563,6 +563,8 @@ def clone_repository(
         environment.pop("BUETPAAS_GIT_TOKEN", None)
         if askpass_path:
             try:
+                # Windows refuses to delete read-only files; restore write first.
+                os.chmod(askpass_path, stat.S_IRUSR | stat.S_IWUSR)
                 os.unlink(askpass_path)
             except FileNotFoundError:
                 pass
